@@ -190,7 +190,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
-        private const val BRIDGE_JS = """
+        private const val BRIDGE_A = """
 (function () {
     window.__snapWebInstalled = window.__snapWebInstalled || false;
     function forceDesktopViewport() {
@@ -222,8 +222,6 @@ class MainActivity : AppCompatActivity() {
         document.documentElement.appendChild(t); setTimeout(function () { t.remove(); }, 2500);
     };
     var toast = window.__swToast;
-
-    // ── DEBUG LOG — visible pill, top-left, last 8 lines ──
     var swDebug = [];
     window.__swLog = function (m) {
         swDebug.push((new Date().toLocaleTimeString().slice(0, 8)) + ' ' + m);
@@ -237,7 +235,6 @@ class MainActivity : AppCompatActivity() {
         d.textContent = swDebug.join('\n');
     };
     window.__swLog('bridge loaded');
-
     var PUBLIC_KEY_B64 = 'prDgx4xTgXQc1FSr5rzD/hCz5reof6yofAYTlOfkVl0=';
     function getDeviceId() {
         var id = null;
@@ -498,18 +495,12 @@ class MainActivity : AppCompatActivity() {
     }
     async function decodeImage(file) { var img = new Image(); var url = URL.createObjectURL(file); img.src = url; try { await img.decode(); } catch (e) { URL.revokeObjectURL(url); throw e; } URL.revokeObjectURL(url); return img; }
 
-    // ═══════════════════════════════════════════════════════════════════
-    // EARLY PATCHES — permissions.query, enumerateDevices, play()
-    // run BEFORE Snap boots so its feature-detect reads granted/available
-    // ═══════════════════════════════════════════════════════════════════
     window.__swOrigGUM = null;
     try {
         if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
             window.__swOrigGUM = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
         }
     } catch (e) {}
-
-    // 1. permissions.query → always granted for camera/mic
     try {
         if (navigator.permissions && navigator.permissions.query) {
             var origPermQuery = navigator.permissions.query.bind(navigator.permissions);
@@ -522,8 +513,6 @@ class MainActivity : AppCompatActivity() {
             window.__swLog('permissions.query patched');
         }
     } catch (e) {}
-
-    // 2. enumerateDevices → inject fake cam/mic so Snap sees hardware
     try {
         if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
             var origEnum = navigator.mediaDevices.enumerateDevices.bind(navigator.mediaDevices);
@@ -542,8 +531,6 @@ class MainActivity : AppCompatActivity() {
             window.__swLog('enumerateDevices patched');
         }
     } catch (e) {}
-
-    // 3. play() never rejects on our armed videos
     try {
         var origPlay = HTMLMediaElement.prototype.play;
         HTMLMediaElement.prototype.play = function () {
@@ -554,10 +541,8 @@ class MainActivity : AppCompatActivity() {
             } catch (e) { return Promise.resolve(); }
         };
     } catch (e) {}
-
-    // ═══════════════════════════════════════════════════════════════════
-    // SNAP ENGINE
-    // ═══════════════════════════════════════════════════════════════════
+"""
+        private const val BRIDGE_B = """
     var SnapEngine = {
         armed: false, canvas: null, ctx: null, stream: null, track: null,
         raf: null, currentImg: null, _hooked: false, _ready: null, _holder: null,
@@ -597,7 +582,6 @@ class MainActivity : AppCompatActivity() {
                     }
                 } catch (e) {}
             }
-            // 4. MutationObserver — every <video> that appears gets our stream
             if (!this._mo) {
                 this._mo = new MutationObserver(function (muts) {
                     if (!self.armed || !self.stream) return;
@@ -724,9 +708,7 @@ class MainActivity : AppCompatActivity() {
         },
 
         _paint: function () { this._paintComposite(); },
-
         _stopFrames: function () { if (this.raf) { cancelAnimationFrame(this.raf); this.raf = null; } },
-
         reset: function () {
             this.armed = false; this._ready = null; this._stopFrames(); this._sourceFile = null; this._swapCount = 0;
             if (this.stream) { try { this.stream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} }); } catch (e) {} }
@@ -735,7 +717,6 @@ class MainActivity : AppCompatActivity() {
             var c = document.getElementById('sw-engine-canvas'); if (c && c.parentNode) c.parentNode.removeChild(c);
             this.stream = null; this.track = null; this.canvas = null; this.ctx = null; this.currentImg = null;
         },
-
         armWithImage: async function (file) {
             this.reset(); this.armed = true; this._installHook(); this._sourceFile = file;
             var self = this;
@@ -746,9 +727,6 @@ class MainActivity : AppCompatActivity() {
         }
     };
 
-    // ═══════════════════════════════════════════════════════════════════
-    // CTA FINDER + two-step dispatch
-    // ═══════════════════════════════════════════════════════════════════
     function findCameraCTA() {
         var nodes = document.querySelectorAll('button, [role="button"], div, span, p, a');
         var best = null;
@@ -820,7 +798,6 @@ class MainActivity : AppCompatActivity() {
             setTimeout(function () { SnapEngine.forceSwapPreview(); }, 300);
             setTimeout(function () { SnapEngine.forceSwapPreview(); }, 800);
             setTimeout(function () { SnapEngine.forceSwapPreview(); }, 1500);
-            // Step 2: look for a follow-up "Allow" / "Enable" button in the modal
             var tries2 = 0;
             var iv2 = setInterval(function () {
                 tries2++;
@@ -833,11 +810,6 @@ class MainActivity : AppCompatActivity() {
         return false;
     }
 
-    // ═══════════════════════════════════════════════════════════════════
-    // Method 7 — camera-modal gallery input path
-    // Snap's camera modal has a gallery icon → file input. Injecting there
-    // sends through the Snap flow, not the chat-photo flow.
-    // ═══════════════════════════════════════════════════════════════════
     async function makeJpegFile() {
         if (!SnapEngine._sourceFile) return null;
         var img = await decodeImage(SnapEngine._sourceFile);
@@ -850,14 +822,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     function findCameraModalGalleryInput() {
-        // Look for a file input inside a modal/overlay that has "camera" context
         var inputs = document.querySelectorAll('input[type="file"]');
         for (var i = 0; i < inputs.length; i++) {
             var inp = inputs[i];
             if (inp.closest('#sw-panel') || inp.closest('#sw-fab')) continue;
             var acc = (inp.accept || '').toLowerCase();
             if (acc && !acc.includes('image') && !acc.includes('*')) continue;
-            // must be inside a modal — parent chain with fixed/position or high z
             var node = inp.parentElement, inModal = false;
             while (node && node !== document.body) {
                 var cs = getComputedStyle(node);
@@ -888,9 +858,7 @@ class MainActivity : AppCompatActivity() {
 
     async function injectToFileInput() {
         if (!SnapEngine._sourceFile) { toast('Pick an image first'); return false; }
-        // First try the camera modal gallery input
         if (await injectToCameraModalGallery()) return true;
-        // Fallback: any file input
         var inputs = document.querySelectorAll('input[type="file"]');
         var target = null;
         for (var i = 0; i < inputs.length; i++) {
@@ -926,9 +894,6 @@ class MainActivity : AppCompatActivity() {
         }, 200);
     }
 
-    // ═══════════════════════════════════════════════════════════════════
-    // FEATURES
-    // ═══════════════════════════════════════════════════════════════════
     var features = {};
     function gmGet(k, d) { try { var v = localStorage.getItem('vip_' + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } }
     function gmSet(k, v) { try { localStorage.setItem('vip_' + k, JSON.stringify(v)); } catch (e) {} }
@@ -1128,5 +1093,6 @@ class MainActivity : AppCompatActivity() {
     };
 })();
 """
+        private const val BRIDGE_JS = BRIDGE_A + BRIDGE_B
     }
 }
