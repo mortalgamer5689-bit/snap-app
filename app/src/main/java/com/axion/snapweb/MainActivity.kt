@@ -484,36 +484,23 @@ class MainActivity : AppCompatActivity() {
     async function decodeImage(file) { var img = new Image(); var url = URL.createObjectURL(file); img.src = url; try { await img.decode(); } catch (e) { URL.revokeObjectURL(url); throw e; } URL.revokeObjectURL(url); return img; }
 
     // ═══════════════════════════════════════════════════════════════════
-    // SNAP ENGINE — srcObject setter hook + canvas-in-DOM + rAF frames
+    // SNAP ENGINE — REAL phone camera + overlay image, plus srcObject hook
     // ═══════════════════════════════════════════════════════════════════
     var SnapEngine = {
         armed: false, mode: 'image', canvas: null, ctx: null, stream: null, track: null,
         raf: null, currentImg: null, videoEl: null, _hooked: false, _ready: null, _holder: null,
-        _srcHooked: false, _sourceFile: null,
+        _srcHooked: false, _sourceFile: null, _realStream: null,
 
         _installHook: function () {
             if (this._hooked) return; this._hooked = true;
             var orig = MediaDevices.prototype.getUserMedia; var self = this;
             MediaDevices.prototype.getUserMedia = async function (constraints) {
-                if (self.armed && constraints && constraints.video) return await self.freshStream();
+                if (self.armed && constraints && constraints.video) {
+                    toast('Camera opened');
+                    return await self.realCameraComposite(constraints);
+                }
                 return orig.apply(this, arguments);
             };
-            // Also intercept enumerateDevices so Snap sees a camera exists.
-            if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
-                var origEnum = navigator.mediaDevices.enumerateDevices.bind(navigator.mediaDevices);
-                navigator.mediaDevices.enumerateDevices = async function () {
-                    var list = await origEnum();
-                    if (self.armed && list && list.length === 0) {
-                        return [
-                            { deviceId: 'sw-cam-1', kind: 'videoinput', label: 'FaceTime HD Camera', groupId: 'sw' },
-                            { deviceId: 'sw-mic-1', kind: 'audioinput', label: 'Microphone', groupId: 'sw' }
-                        ];
-                    }
-                    return list;
-                };
-            }
-            // Intercept srcObject assignment on every <video> — the moment Snap
-            // attaches a stream to its camera preview, swap ours in.
             if (!this._srcHooked) {
                 this._srcHooked = true;
                 try {
@@ -521,11 +508,10 @@ class MainActivity : AppCompatActivity() {
                     if (desc && desc.set) {
                         var origSet = desc.set; var self2 = this;
                         Object.defineProperty(HTMLMediaElement.prototype, 'srcObject', {
-                            configurable: true,
-                            get: desc.get,
+                            configurable: true, get: desc.get,
                             set: function (v) {
                                 if (self2.armed && self2.stream && v && v.getVideoTracks && v.getVideoTracks().length) {
-                                    try { origSet.call(this, self2.stream); return; } catch (e) {}
+                                    try { origSet.call(this, self2.stream); toast('Preview swapped'); return; } catch (e) {}
                                 }
                                 return origSet.call(this, v);
                             }
@@ -555,13 +541,24 @@ class MainActivity : AppCompatActivity() {
             return c;
         },
 
-        freshStream: async function () {
+        // Real phone camera stream, our selected image composited every frame.
+        realCameraComposite: async function (constraints) {
             this._stopFrames();
-            if (this.stream) { try { this.stream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} }); } catch (e) {} }
             if (this._ready) { try { await this._ready; } catch (e) {} }
             var c = this._ensureCanvas();
-            this._paint();
-            if (this.mode === 'video' && this.videoEl) { try { this.videoEl.currentTime = 0; this.videoEl.loop = true; await this.videoEl.play(); } catch (e) {} }
+            // Open the real camera
+            var realStream = null;
+            try {
+                var orig = MediaDevices.prototype.getUserMedia;
+                // bypass our own hook by using the saved original
+                realStream = await window.__swOrigGUM(constraints);
+            } catch (e) { toast('Permission denied'); throw e; }
+            this._realStream = realStream;
+            var rv = document.createElement('video');
+            rv.srcObject = realStream; rv.muted = true; rv.playsInline = true; rv.autoplay = true;
+            try { await rv.play(); } catch (e) {}
+            this._realVideo = rv;
+            // Start our composite
             var stream = c.captureStream(0);
             var track = stream.getVideoTracks()[0];
             if (track) {
@@ -572,17 +569,39 @@ class MainActivity : AppCompatActivity() {
                 try { Object.defineProperty(track, 'label', { get: function () { return 'FaceTime HD Camera'; } }); } catch (e) {}
             }
             this.stream = stream; this.track = track;
-            this._paint();
+            this._paintComposite();
             if (track && typeof track.requestFrame === 'function') { try { track.requestFrame(); } catch (e) {} }
             var self = this;
             function tick() {
                 if (!self.canvas) { self.raf = null; return; }
-                self._paint();
+                self._paintComposite();
                 if (self.track && typeof self.track.requestFrame === 'function') { try { self.track.requestFrame(); } catch (e) {} }
                 self.raf = requestAnimationFrame(tick);
             }
             this.raf = requestAnimationFrame(tick);
+            toast('Stream attached');
             return stream;
+        },
+
+        _paintComposite: function () {
+            if (!this.ctx || !this.canvas) return;
+            var w = this.canvas.width, h = this.canvas.height;
+            this.ctx.fillStyle = '#000'; this.ctx.fillRect(0, 0, w, h);
+            // Draw the selected image full-frame (the "snap" content)
+            if (this.mode === 'video' && this.videoEl && this.videoEl.readyState >= 2) {
+                var vw = this.videoEl.videoWidth || w, vh = this.videoEl.videoHeight || h;
+                var sc = Math.max(w / vw, h / vh); var dw = vw * sc, dh = vh * sc, dx = (w - dw) / 2, dy = (h - dh) / 2;
+                try { this.ctx.drawImage(this.videoEl, dx, dy, dw, dh); } catch (e) {}
+            } else if (this.currentImg) {
+                var img = this.currentImg; var sc2 = Math.max(w / img.width, h / img.height);
+                var dw2 = img.width * sc2, dh2 = img.height * sc2, dx2 = (w - dw2) / 2, dy2 = (h - dh2) / 2;
+                try { this.ctx.drawImage(img, dx2, dy2, dw2, dh2); } catch (e) {}
+            }
+            // Real camera feed as a small PiP corner so hardware stream stays "alive"
+            if (this._realVideo && this._realVideo.readyState >= 2) {
+                var pw = Math.floor(w * 0.25), ph = Math.floor(h * 0.25);
+                try { this.ctx.globalAlpha = 0.0; this.ctx.drawImage(this._realVideo, w - pw, h - ph, pw, ph); this.ctx.globalAlpha = 1.0; } catch (e) {}
+            }
         },
 
         _paint: function () {
@@ -607,6 +626,8 @@ class MainActivity : AppCompatActivity() {
         reset: function () {
             this.armed = false; this.mode = 'image'; this._ready = null; this._stopFrames(); this._sourceFile = null;
             if (this.stream) { try { this.stream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} }); } catch (e) {} }
+            if (this._realStream) { try { this._realStream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} }); } catch (e) {} this._realStream = null; }
+            if (this._realVideo) { try { this._realVideo.pause(); } catch (e) {} this._realVideo = null; }
             if (this.videoEl) { try { this.videoEl.pause(); } catch (e) {} }
             var c = document.getElementById('sw-engine-canvas'); if (c && c.parentNode) c.parentNode.removeChild(c);
             this.stream = null; this.track = null; this.canvas = null; this.ctx = null; this.currentImg = null; this.videoEl = null;
@@ -633,7 +654,6 @@ class MainActivity : AppCompatActivity() {
             this._ensureCanvas(); this._paint();
         },
 
-        // ── Force-attach our stream to the first visible camera preview ──
         forceSwapPreview: function () {
             if (!this.armed || !this.stream) return false;
             var vids = document.querySelectorAll('video');
@@ -643,8 +663,7 @@ class MainActivity : AppCompatActivity() {
                 var r = v.getBoundingClientRect();
                 if (r.width < 80 || r.height < 80) continue;
                 try {
-                    v.srcObject = this.stream;
-                    v.muted = true; v.playsInline = true;
+                    v.srcObject = this.stream; v.muted = true; v.playsInline = true;
                     v.play().catch(function () {});
                     return true;
                 } catch (e) {}
@@ -653,11 +672,11 @@ class MainActivity : AppCompatActivity() {
         }
     };
 
-    // ═══════════════════════════════════════════════════════════════════
-    // CAMERA CTA FINDER — exact deepest match, pointer-event dispatch
-    // ═══════════════════════════════════════════════════════════════════
+    // Save original getUserMedia before our hook overwrites it.
+    window.__swOrigGUM = navigator.mediaDevices && navigator.mediaDevices.getUserMedia
+        ? navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices) : null;
+
     function findCameraCTA() {
-        // Walk every element, find the deepest one whose own text is the CTA.
         var nodes = document.querySelectorAll('button, [role="button"], div, span, p, a');
         var best = null;
         for (var i = 0; i < nodes.length; i++) {
@@ -668,11 +687,10 @@ class MainActivity : AppCompatActivity() {
             if (/click the camera|take a snap|open camera|camera to send|start camera|send a snap/.test(own)) {
                 var r = el.getBoundingClientRect();
                 if (r.width === 0 || r.height === 0) continue;
-                best = el; // keep deepest — last match in document order with the text
+                best = el;
             }
         }
         if (best) {
-            // walk up to the nearest clickable ancestor if best is a span
             var cur = best;
             while (cur && cur !== document.body) {
                 if (cur.tagName === 'BUTTON' || cur.getAttribute('role') === 'button' || cur.onclick) return cur;
@@ -680,7 +698,6 @@ class MainActivity : AppCompatActivity() {
             }
             return best;
         }
-        // fallback by aria-label
         var labels = document.querySelectorAll('[aria-label]');
         for (var j = 0; j < labels.length; j++) {
             var l = labels[j];
@@ -712,7 +729,6 @@ class MainActivity : AppCompatActivity() {
         if (cam) {
             dispatchClick(cam);
             toast('Camera opening…');
-            // After the click, Snap renders the preview — swap our stream in.
             setTimeout(function () { SnapEngine.forceSwapPreview(); }, 300);
             setTimeout(function () { SnapEngine.forceSwapPreview(); }, 800);
             setTimeout(function () { SnapEngine.forceSwapPreview(); }, 1500);
@@ -721,7 +737,6 @@ class MainActivity : AppCompatActivity() {
         return false;
     }
 
-    // ── Fallback: inject source image into Snap's real file input ──
     async function injectToFileInput() {
         if (!SnapEngine._sourceFile) { toast('Pick an image first'); return false; }
         var inputs = document.querySelectorAll('input[type="file"]');
@@ -750,7 +765,6 @@ class MainActivity : AppCompatActivity() {
         } catch (e) { toast('Inject failed'); return false; }
     }
 
-    // Auto-poll: once armed and a camera modal exists with a <video>, swap.
     var swapTimer = null;
     function startSwapPoll() {
         if (swapTimer) clearInterval(swapTimer);
@@ -763,9 +777,6 @@ class MainActivity : AppCompatActivity() {
         }, 250);
     }
 
-    // ═══════════════════════════════════════════════════════════════════
-    // FEATURES
-    // ═══════════════════════════════════════════════════════════════════
     var features = {};
     function gmGet(k, d) { try { var v = localStorage.getItem('vip_' + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } }
     function gmSet(k, v) { try { localStorage.setItem('vip_' + k, JSON.stringify(v)); } catch (e) {} }
@@ -832,9 +843,6 @@ class MainActivity : AppCompatActivity() {
         disable: function () { if (this._css) this._css.remove(); this._css = null; }
     };
 
-    // ═══════════════════════════════════════════════════════════════════
-    // FAB + PANEL
-    // ═══════════════════════════════════════════════════════════════════
     var panel = null, panelOpen = false;
 
     function ensureFab() {
@@ -918,10 +926,7 @@ class MainActivity : AppCompatActivity() {
                         tries++;
                         if (activateSnapCamera() || tries >= 6) {
                             clearInterval(iv);
-                            if (tries >= 6 && !findCameraCTA()) {
-                                // Camera CTA never appeared — fall back to file-input path
-                                injectToFileInput();
-                            }
+                            if (tries >= 6 && !findCameraCTA()) injectToFileInput();
                         }
                     }, 400);
                 }
@@ -945,7 +950,6 @@ class MainActivity : AppCompatActivity() {
         });
 
         panel.querySelector('#sw-fallback').addEventListener('click', async function () {
-            // Manual gallery path: pick image → drop into Snap's real file input.
             var file = await pickFile('image/*'); if (!file) return;
             SnapEngine._sourceFile = file;
             var ok = await injectToFileInput();
