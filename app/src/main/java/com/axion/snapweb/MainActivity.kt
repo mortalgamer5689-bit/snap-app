@@ -34,10 +34,23 @@ class MainActivity : AppCompatActivity() {
     private lateinit var prefs: android.content.SharedPreferences
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var redirectOnce = false
+    private var pendingPermissionRequest: PermissionRequest? = null
 
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { }
+    ) { result ->
+        // After Android runtime perms resolve, grant any queued WebView request.
+        val req = pendingPermissionRequest
+        if (req != null) {
+            val granted = result.values.all { it }
+            if (granted) {
+                try { req.grant(req.resources) } catch (_: Exception) {}
+            } else {
+                try { req.deny() } catch (_: Exception) {}
+            }
+            pendingPermissionRequest = null
+        }
+    }
 
     private val fileChooser = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -57,15 +70,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("snapweb", MODE_PRIVATE)
 
-        val perms = mutableListOf<String>()
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)
-            perms += Manifest.permission.CAMERA
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
-            perms += Manifest.permission.RECORD_AUDIO
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
-            perms += Manifest.permission.POST_NOTIFICATIONS
-        if (perms.isNotEmpty()) permLauncher.launch(perms.toTypedArray())
+        ensureRuntimePerms()
 
         window.statusBarColor = Color.TRANSPARENT
         window.navigationBarColor = Color.TRANSPARENT
@@ -92,9 +97,11 @@ class MainActivity : AppCompatActivity() {
             builtInZoomControls = false
             displayZoomControls = false
 
-            // No zoom: viewport width comes from the page itself, WebView renders 1:1.
             useWideViewPort = true
             loadWithOverviewMode = true
+            // Desktop layout is ~1400 CSS px wide; 1080px phone = 0.77 scale.
+            // No pinch, no auto re-zoom after load.
+            setInitialScale(77)
 
             cacheMode = WebSettings.LOAD_DEFAULT
             userAgentString = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
@@ -102,8 +109,11 @@ class MainActivity : AppCompatActivity() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
             }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                @Suppress("DEPRECATION")
+                allowUniversalAccessFromFileURLs = true
+            }
         }
-        web.setInitialScale(100)
 
         web.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
@@ -126,7 +136,16 @@ class MainActivity : AppCompatActivity() {
 
         web.webChromeClient = object : WebChromeClient() {
             override fun onPermissionRequest(request: PermissionRequest) {
-                request.grant(request.resources)
+                // Snap requests video+audio capture. Ensure Android runtime perms
+                // first; if missing, queue the WebView grant behind the OS prompt.
+                runOnUiThread {
+                    if (hasCameraAndAudio()) {
+                        try { request.grant(request.resources) } catch (_: Exception) {}
+                    } else {
+                        pendingPermissionRequest = request
+                        ensureRuntimePerms()
+                    }
+                }
             }
             override fun onShowFileChooser(
                 webView: WebView,
@@ -185,6 +204,24 @@ class MainActivity : AppCompatActivity() {
         web.loadUrl("https://web.snapchat.com/web/")
     }
 
+    private fun hasCameraAndAudio(): Boolean {
+        val cam = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        val aud = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        return cam && aud
+    }
+
+    private fun ensureRuntimePerms() {
+        val perms = mutableListOf<String>()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)
+            perms += Manifest.permission.CAMERA
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+            perms += Manifest.permission.RECORD_AUDIO
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            perms += Manifest.permission.POST_NOTIFICATIONS
+        if (perms.isNotEmpty()) permLauncher.launch(perms.toTypedArray())
+    }
+
     private fun handleBack() {
         web.evaluateJavascript(
             "(function(){ if (window.__snapNav && window.__snapNav.back()) return 'handled'; return 'fallthrough'; })();"
@@ -199,10 +236,17 @@ class MainActivity : AppCompatActivity() {
 (function () {
     window.__snapWebInstalled = window.__snapWebInstalled || false;
 
-    // No zoom. Kill any viewport meta the page ships and pin 1:1.
-    function killZoom() {
+    // ── DESKTOP VIEWPORT ──
+    // Snap serves the 3-pane web shell only above ~1200 CSS px.
+    // We pin the layout viewport at 1400 and let WebView's 77% scale fit it
+    // to the phone — the visible result is image-two's layout, no pinch,
+    // no re-zoom, no viewport rewrites after load.
+    function forceDesktopViewport() {
+        if (window.__snapViewportSet) return;
         var m = document.querySelector('meta[name="viewport"]');
-        if (m) m.setAttribute('content', 'width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no');
+        if (!m) { m = document.createElement('meta'); m.name = 'viewport'; document.head.appendChild(m); }
+        m.setAttribute('content', 'width=1400, initial-scale=0.77, minimum-scale=0.77, maximum-scale=0.77, user-scalable=no');
+        window.__snapViewportSet = true;
         var css = document.getElementById('snapweb-css');
         if (!css) {
             css = document.createElement('style'); css.id = 'snapweb-css';
@@ -210,7 +254,8 @@ class MainActivity : AppCompatActivity() {
             document.head.appendChild(css);
         }
     }
-    if (document.head) killZoom(); else document.addEventListener('DOMContentLoaded', killZoom, { once: true });
+    if (document.head) forceDesktopViewport();
+    else document.addEventListener('DOMContentLoaded', forceDesktopViewport, { once: true });
 
     if (!window.__snapGesturesBound) {
         window.__snapGesturesBound = true;
@@ -392,7 +437,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    // NAME EXTRACTION — v16.6 logic
+    // NAME EXTRACTION
     // ═══════════════════════════════════════════════════════════════════
     function sanitizeFilename(name) { return String(name || 'unknown').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/\s+/g, '_').replace(/^\.+|\.+$/g, '').slice(0, 40) || 'unknown'; }
     var NAME_BLOCKLIST = /^(you|me|snapchat|snap|new chat|chat|search|web|saved in chat|team snapchat|story|view|reply|send a chat|type a message|add a caption|tap to view|open|delivered|sent|received|opened|see who viewed|see who viewed.*|screenshotted|saved|deleted|send|share|close|back|next|previous|reply to|add to|report|download|copy link|more options|options|menu|settings|profile|friends|stories|spotlight|discover|notification|notifications|conversation|messages|new message|new snap|tap to view|tap to start|follow|added|pending|accept|decline|block|mute|unmute|pin|unpin|mark as read|mark as unread|delete|forward|forwarded|photo|video|from camera roll|camera roll|emoji|sticker|gif|text|draw|edit|send|post|save|upload|tap to load|loading|loading\.\.\.|scroll for more|see more|see all|view all|today|yesterday|tomorrow|now|just now|sunday|monday|tuesday|wednesday|thursday|friday|saturday|january|february|march|april|may|june|july|august|september|october|november|december)$/i;
@@ -502,7 +547,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    // SNAP ENGINE — canvas lives in live DOM, frames pushed on rAF
+    // SNAP ENGINE — canvas-in-DOM, rAF frame push
     // ═══════════════════════════════════════════════════════════════════
     function pickFile(accept) {
         return new Promise(function (resolve) {
@@ -532,7 +577,6 @@ class MainActivity : AppCompatActivity() {
             var holder = document.getElementById('sw-engine-holder');
             if (!holder) {
                 holder = document.createElement('div'); holder.id = 'sw-engine-holder';
-                // parked offscreen but still composited — display:none kills frame production
                 holder.style.cssText = 'position:fixed;left:-2000px;top:-2000px;width:1080px;height:1920px;pointer-events:none;';
                 document.documentElement.appendChild(holder);
             }
@@ -545,7 +589,7 @@ class MainActivity : AppCompatActivity() {
                 holder.appendChild(c);
             }
             this.canvas = c;
-            this.ctx = c.getContext('2d', { alpha: false, willReadFrequently: false });
+            this.ctx = c.getContext('2d', { alpha: false });
             return c;
         },
 
@@ -561,7 +605,6 @@ class MainActivity : AppCompatActivity() {
                 try { this.videoEl.currentTime = 0; this.videoEl.loop = true; await this.videoEl.play(); } catch (e) {}
             }
 
-            // One blank frame of the right size so Snap's <video> knows the dimensions
             var stream = c.captureStream(0);
             var track = stream.getVideoTracks()[0];
             if (track) {
@@ -573,11 +616,9 @@ class MainActivity : AppCompatActivity() {
             }
             this.stream = stream; this.track = track;
 
-            // paint once, push once — immediately, before any rAF tick
             this._paint();
             if (track && typeof track.requestFrame === 'function') { try { track.requestFrame(); } catch (e) {} }
 
-            // rAF loop: paint + push every displayed frame
             var self = this;
             function tick() {
                 if (!self.canvas) { self.raf = null; return; }
@@ -622,7 +663,6 @@ class MainActivity : AppCompatActivity() {
             var self = this;
             this._ready = (async function () { self.currentImg = await decodeImage(file); })();
             await this._ready;
-            // pre-build the canvas so the frame is hot before getUserMedia fires
             this._ensureCanvas(); this._paint();
         },
 
@@ -641,37 +681,32 @@ class MainActivity : AppCompatActivity() {
     };
 
     function findCameraButton() {
-        // 1. aria-label pass — "Camera" / "Take a Snap" / "Send a Snap"
-        var labels = document.querySelectorAll('[aria-label]');
-        for (var i = 0; i < labels.length; i++) {
-            var el = labels[i];
+        // Snap's own "Click the Camera to send Snaps" button carries
+        // aria-label="Camera" / textContent="Click the Camera to send Snaps".
+        // Match that first — it's the one Snap expects to fire getUserMedia.
+        var byText = document.querySelectorAll('button, [role="button"], [aria-label]');
+        for (var i = 0; i < byText.length; i++) {
+            var el = byText[i];
             if (el.closest('#sw-panel') || el.closest('#sw-fab') || el.closest('#sw-keygate')) continue;
-            var a = (el.getAttribute('aria-label') || '').toLowerCase();
-            if (/(camera|take a snap|send a snap|snap camera|capture)/.test(a) && !/gallery|photo|image|upload|album|library/.test(a)) {
+            var txt = ((el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
+            if (/click the camera|take a snap|open camera|camera to send|start camera|send a snap/.test(txt)) {
                 var r = el.getBoundingClientRect(); if (r.width > 0 && r.height > 0) return el;
             }
         }
-        // 2. button text / testid pass
-        var all = document.querySelectorAll('button, [role="button"]');
-        for (var j = 0; j < all.length; j++) {
-            var b = all[j]; if (b.closest('#sw-panel') || b.closest('#sw-fab')) continue;
-            var txt = (b.textContent || '').toLowerCase();
-            var sig = ((b.getAttribute('data-testid') || '') + ' ' + (b.className || '') + ' ' + (b.id || '') + ' ' + txt).toLowerCase();
-            if (/camera/.test(sig) && !/gallery|album|library/.test(sig)) { var r2 = b.getBoundingClientRect(); if (r2.width > 0) return b; }
-        }
-        // 3. leftmost small composer button — reject anything that smells like gallery
-        var composer = document.querySelector('form, [class*="composer"], [class*="chat-input"], [class*="ChatInput"]');
-        if (composer) {
-            var btns = Array.from(composer.querySelectorAll('button, [role="button"]'));
-            btns.sort(function (a, b) { return a.getBoundingClientRect().left - b.getBoundingClientRect().left; });
-            for (var k = 0; k < btns.length; k++) {
-                var rr = btns[k].getBoundingClientRect();
-                if (rr.width > 0 && rr.width < 80) {
-                    var s2 = ((btns[k].getAttribute('aria-label') || '') + ' ' + (btns[k].className || '') + ' ' + (btns[k].textContent || '')).toLowerCase();
-                    if (/gallery|album|library|photo|image|upload/.test(s2)) continue;
-                    return btns[k];
-                }
+        var labels = document.querySelectorAll('[aria-label]');
+        for (var j = 0; j < labels.length; j++) {
+            var l = labels[j];
+            if (l.closest('#sw-panel') || l.closest('#sw-fab') || l.closest('#sw-keygate')) continue;
+            var a = (l.getAttribute('aria-label') || '').toLowerCase();
+            if (/(camera|take a snap|send a snap|snap camera|capture)/.test(a) && !/gallery|photo|image|upload|album|library/.test(a)) {
+                var rr = l.getBoundingClientRect(); if (rr.width > 0 && rr.height > 0) return l;
             }
+        }
+        var all = document.querySelectorAll('button, [role="button"]');
+        for (var k = 0; k < all.length; k++) {
+            var b = all[k]; if (b.closest('#sw-panel') || b.closest('#sw-fab')) continue;
+            var sig = ((b.getAttribute('data-testid') || '') + ' ' + (b.className || '') + ' ' + (b.id || '')).toLowerCase();
+            if (/camera/.test(sig) && !/gallery|album|library/.test(sig)) { var r3 = b.getBoundingClientRect(); if (r3.width > 0) return b; }
         }
         return null;
     }
@@ -680,6 +715,7 @@ class MainActivity : AppCompatActivity() {
         var cam = findCameraButton();
         if (cam) {
             try { cam.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch (e) {}
+            try { cam.focus && cam.focus(); } catch (e) {}
             cam.click();
             toast('Camera opening…');
             return true;
@@ -842,7 +878,6 @@ class MainActivity : AppCompatActivity() {
             var file = await pickFile('image/*'); if (!file) return;
             try {
                 await SnapEngine.armWithImage(file);
-                // Retry camera-button discovery a few times — DOM may settle after arm.
                 if (!activateSnapCamera()) {
                     var tries = 0;
                     var iv = setInterval(function () {
