@@ -102,7 +102,8 @@ class MainActivity : AppCompatActivity() {
                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
             }
         }
-        web.setInitialScale(72)
+        // 100 = natural desktop density; the injected viewport meta does the shrink.
+        web.setInitialScale(100)
 
         web.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
@@ -119,7 +120,6 @@ class MainActivity : AppCompatActivity() {
                     view.postDelayed({ view.loadUrl("https://web.snapchat.com/web/") }, 250)
                     return
                 }
-                try { view.setInitialScale(72) } catch (_: Exception) {}
                 view.evaluateJavascript(BRIDGE_JS, null)
             }
         }
@@ -199,6 +199,20 @@ class MainActivity : AppCompatActivity() {
 (function () {
     window.__snapWebInstalled = window.__snapWebInstalled || false;
 
+    // ── DESKTOP VIEWPORT ──
+    // Force the layout viewport wide enough that Snap serves the 3-pane
+    // desktop shell, then shrink it slightly via the WebView scale.
+    // 1400 = desktop shell width, initial-scale 0.82 = ~18% shrink, not a crop.
+    function forceDesktopViewport() {
+        if (window.__snapViewportSet) return;
+        var m = document.querySelector('meta[name="viewport"]');
+        if (!m) { m = document.createElement('meta'); m.name = 'viewport'; document.head.appendChild(m); }
+        m.setAttribute('content', 'width=1400, initial-scale=0.82, minimum-scale=0.82, maximum-scale=0.82, user-scalable=no');
+        window.__snapViewportSet = true;
+    }
+    if (document.head) forceDesktopViewport();
+    else document.addEventListener('DOMContentLoaded', forceDesktopViewport, { once: true });
+
     // CSS — pinch/tap zoom off, scroll keeps working
     if (!document.getElementById('snapweb-css')) {
         var css = document.createElement('style'); css.id = 'snapweb-css';
@@ -238,8 +252,6 @@ class MainActivity : AppCompatActivity() {
     function b64uDecode(str) { str = str.replace(/-/g, '+').replace(/_/g, '/'); while (str.length % 4) str += '='; var bin = atob(str), out = new Uint8Array(bin.length); for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i); return out; }
     function b64Decode(str) { var bin = atob(str), out = new Uint8Array(bin.length); for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i); return out; }
 
-    // ─── Pure-JS Ed25519 verify (BigInt math, works on old WebView) ───
-    // Verified against RFC 8032 test vectors. Same signature format as WebCrypto Ed25519.
     function verifyEd25519Pure(pk, sig, msg) {
         var P = (1n << 255n) - 19n;
         var D = 37095705934669439343138083508754565189542113879843219016388785533085940283555n;
@@ -305,11 +317,9 @@ class MainActivity : AppCompatActivity() {
             for (var i = 31; i >= 0; i--) S = (S << 8n) | BigInt(sigS[i]);
             if (S >= L) return false;
 
-            // h = SHA-512(R || A || M) mod L
             var hBytes = new Uint8Array(64 + 32 + msg.length);
             hBytes.set(sigR, 0); hBytes.set(pk, 32); hBytes.set(msg, 64);
 
-            // SHA-512 via WebCrypto (available on all WebView since API 26)
             return crypto.subtle.digest('SHA-512', hBytes).then(function (digest) {
                 var hMod = 0n;
                 var dv = new Uint8Array(digest);
@@ -338,8 +348,6 @@ class MainActivity : AppCompatActivity() {
         var msg = new TextEncoder().encode(parts[0]);
 
         var valid = false;
-        // WebCrypto Ed25519 is not reliably implemented on Android WebView.
-        // Trust a true result, but never trust a false — fall through to pure-JS.
         if (crypto.subtle && crypto.subtle.importKey) {
             try {
                 var cryptoKey = await crypto.subtle.importKey('raw', rawPub, { name: 'Ed25519' }, false, ['verify']);
@@ -517,7 +525,7 @@ class MainActivity : AppCompatActivity() {
 
     var SnapEngine = {
         armed: false, mode: 'image', canvas: null, ctx: null, stream: null, track: null, pump: null,
-        currentImg: null, videoEl: null, _hooked: false, _ready: null,
+        currentImg: null, videoEl: null, _hooked: false, _ready: null, _holder: null,
         _installHook: function () {
             if (this._hooked) return; this._hooked = true;
             var orig = MediaDevices.prototype.getUserMedia; var self = this;
@@ -530,18 +538,41 @@ class MainActivity : AppCompatActivity() {
             this._stopPump();
             if (this.stream) { try { this.stream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} }); } catch (e) {} }
             if (this._ready) { try { await this._ready; } catch (e) {} }
+
+            // Canvas lives in the DOM (offscreen, still laid out) so WebView's
+            // compositor actually advances frames — a detached canvas produces
+            // an empty captureStream track and a black <video>.
+            var holder = document.getElementById('sw-engine-holder');
+            if (!holder) {
+                holder = document.createElement('div'); holder.id = 'sw-engine-holder';
+                holder.style.cssText = 'position:fixed;left:-2000px;top:-2000px;width:1080px;height:1920px;pointer-events:none;opacity:0.01;';
+                document.documentElement.appendChild(holder);
+            }
+            this._holder = holder;
             var c = document.createElement('canvas'); c.width = 1080; c.height = 1920;
-            this.canvas = c; this.ctx = c.getContext('2d');
+            c.style.cssText = 'display:block;width:1080px;height:1920px;';
+            holder.innerHTML = ''; holder.appendChild(c);
+            this.canvas = c; this.ctx = c.getContext('2d', { alpha: false });
             this._paint();
             if (this.mode === 'video' && this.videoEl) { try { this.videoEl.currentTime = 0; this.videoEl.loop = true; await this.videoEl.play(); } catch (e) {} }
-            var stream = c.captureStream(30); var track = stream.getVideoTracks()[0];
+
+            // captureStream(0) = manual frame push; requestFrame() is what makes
+            // Android WebView emit frames. captureStream(30) with no requestFrame
+            // is the old black-screen path.
+            var stream = c.captureStream(0);
+            var track = stream.getVideoTracks()[0];
             if (track) {
+                try { track.contentHint = 'motion'; } catch (e) {}
                 var origGS = track.getSettings.bind(track);
                 track.getSettings = function () { return Object.assign({}, origGS(), { width: c.width, height: c.height, frameRate: 30, facingMode: 'user', deviceId: 'default' }); };
                 track.getCapabilities = function () { return { width: { max: 1080 }, height: { max: 1920 }, frameRate: { max: 30 }, facingMode: ['user'] }; };
                 try { Object.defineProperty(track, 'label', { get: function () { return 'FaceTime HD Camera'; } }); } catch (e) {}
             }
-            this.stream = stream; this.track = track; this._startPump(); return stream;
+            this.stream = stream; this.track = track;
+            this._paint();
+            if (track && typeof track.requestFrame === 'function') { try { track.requestFrame(); } catch (e) {} }
+            this._startPump();
+            return stream;
         },
         _paint: function () {
             if (!this.ctx || !this.canvas) return;
@@ -561,13 +592,18 @@ class MainActivity : AppCompatActivity() {
         },
         _startPump: function () {
             if (this.pump) return; var self = this;
-            this.pump = setInterval(function () { if (!self.canvas) return; self._paint(); if (self.track && typeof self.track.requestFrame === 'function') { try { self.track.requestFrame(); } catch (e) {} } }, 33);
+            this.pump = setInterval(function () {
+                if (!self.canvas) return;
+                self._paint();
+                if (self.track && typeof self.track.requestFrame === 'function') { try { self.track.requestFrame(); } catch (e) {} }
+            }, 33);
         },
         _stopPump: function () { if (this.pump) { clearInterval(this.pump); this.pump = null; } },
         reset: function () {
             this.armed = false; this.mode = 'image'; this._ready = null; this._stopPump();
             if (this.stream) { try { this.stream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} }); } catch (e) {} }
             if (this.videoEl) { try { this.videoEl.pause(); } catch (e) {} }
+            if (this._holder) { try { this._holder.innerHTML = ''; } catch (e) {} this._holder = null; }
             this.stream = null; this.track = null; this.canvas = null; this.ctx = null; this.currentImg = null; this.videoEl = null;
         },
         armWithImage: async function (file) {
@@ -590,26 +626,38 @@ class MainActivity : AppCompatActivity() {
     };
 
     function findCameraButton() {
+        // Exact-label pass first — "Camera" / "Take a Snap" / "Send a Snap" beat
+        // any generic data-testid match. Gallery/photo/upload rejected.
         var labels = document.querySelectorAll('[aria-label]');
         for (var i = 0; i < labels.length; i++) {
             var el = labels[i];
             if (el.closest('#sw-panel') || el.closest('#sw-fab') || el.closest('#sw-keygate')) continue;
-            var a = (el.getAttribute('aria-label') || '').toLowerCase();
-            if (/(camera|take a snap|send a snap|snap camera|capture)/.test(a) && !/gallery|photo|image|upload/.test(a)) {
+            var a = (el.getAttribute('aria-label') || '').toLowerCase().trim();
+            if (/^(camera|open camera|take a snap|take a photo|send a snap|snap camera|capture)$/.test(a) || /camera|take a snap|send a snap|capture/.test(a)) {
+                if (/gallery|photo|image|upload|album|library/.test(a)) continue;
                 var r = el.getBoundingClientRect(); if (r.width > 0 && r.height > 0) return el;
             }
         }
+        // Button text / testid / class pass
         var all = document.querySelectorAll('button, [role="button"]');
         for (var j = 0; j < all.length; j++) {
             var b = all[j]; if (b.closest('#sw-panel') || b.closest('#sw-fab')) continue;
-            var sig = ((b.getAttribute('data-testid') || '') + ' ' + (b.className || '') + ' ' + (b.id || '')).toLowerCase();
-            if (/camera/.test(sig)) { var r2 = b.getBoundingClientRect(); if (r2.width > 0) return b; }
+            var sig = ((b.getAttribute('data-testid') || '') + ' ' + (b.className || '') + ' ' + (b.id || '') + ' ' + (b.textContent || '')).toLowerCase();
+            if (/camera/.test(sig) && !/gallery|album|library/.test(sig)) { var r2 = b.getBoundingClientRect(); if (r2.width > 0) return b; }
         }
+        // Leftmost small composer button — last resort.
         var composer = document.querySelector('form, [class*="composer"], [class*="chat-input"], [class*="ChatInput"]');
         if (composer) {
             var btns = Array.from(composer.querySelectorAll('button, [role="button"]'));
             btns.sort(function (a, b) { return a.getBoundingClientRect().left - b.getBoundingClientRect().left; });
-            for (var k = 0; k < btns.length; k++) { var rr = btns[k].getBoundingClientRect(); if (rr.width > 0 && rr.width < 80) return btns[k]; }
+            for (var k = 0; k < btns.length; k++) {
+                var rr = btns[k].getBoundingClientRect();
+                if (rr.width > 0 && rr.width < 80) {
+                    var s2 = ((btns[k].getAttribute('aria-label') || '') + ' ' + (btns[k].className || '')).toLowerCase();
+                    if (/gallery|album|library|photo|image/.test(s2)) continue;
+                    return btns[k];
+                }
+            }
         }
         return null;
     }
@@ -738,7 +786,6 @@ class MainActivity : AppCompatActivity() {
         style.textContent = '#sw-panel .vip-row{display:flex;justify-content:space-between;align-items:center;padding:9px 14px;margin:5px 0;border-radius:999px;cursor:pointer;background:rgba(255,255,255,.035);border:1px solid transparent;transition:all .18s;}#sw-panel .vip-row:hover{background:rgba(255,255,255,.08);border-color:rgba(192,132,252,.5);}#sw-panel .vip-row.on{background:linear-gradient(90deg,rgba(192,132,252,.22),rgba(244,114,182,.1));border-color:rgba(192,132,252,.5);}#sw-panel .vip-label{font-weight:600;font-size:12px;}#sw-panel .vip-toggle{width:38px;height:20px;border-radius:999px;background:rgba(255,255,255,.1);position:relative;transition:background .22s;flex-shrink:0;}#sw-panel .vip-toggle::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#9d94b8;transition:transform .26s cubic-bezier(.22,1,.36,1),background .22s;}#sw-panel .vip-row.on .vip-toggle{background:linear-gradient(135deg,#c084fc,#f472b6);}#sw-panel .vip-row.on .vip-toggle::after{transform:translateX(18px);background:#fff;}';
         document.head.appendChild(style);
 
-        // Feature toggles
         var rows = panel.querySelector('#sw-rows');
         var persisted = {}; try { persisted = JSON.parse(gmGet('features_state', '{}')); } catch (e) {}
         Object.keys(features).forEach(function (key) {
@@ -754,12 +801,10 @@ class MainActivity : AppCompatActivity() {
             rows.appendChild(row);
         });
 
-        // Timer
         var timerEl = panel.querySelector('#sw-timer');
         function updateTimer() { if (!isLicenseValid()) { if (panel) panel.remove(); showKeyGate(); return; } timerEl.textContent = 'TIME LEFT · ' + formatRemaining(remainingMs()); }
         updateTimer(); setInterval(updateTimer, 30000);
 
-        // Download enable
         var dlBtn = panel.querySelector('#sw-dl');
         function refreshDl() { dlBtn.disabled = !isSnapViewerOpen(); dlBtn.style.opacity = dlBtn.disabled ? '.45' : '1'; }
         refreshDl(); setInterval(refreshDl, 700);
