@@ -39,7 +39,6 @@ class MainActivity : AppCompatActivity() {
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { result ->
-        // After Android runtime perms resolve, grant any queued WebView request.
         val req = pendingPermissionRequest
         if (req != null) {
             val granted = result.values.all { it }
@@ -99,8 +98,6 @@ class MainActivity : AppCompatActivity() {
 
             useWideViewPort = true
             loadWithOverviewMode = true
-            // Desktop layout is ~1400 CSS px wide; 1080px phone = 0.77 scale.
-            // No pinch, no auto re-zoom after load.
             setInitialScale(77)
 
             cacheMode = WebSettings.LOAD_DEFAULT
@@ -108,10 +105,6 @@ class MainActivity : AppCompatActivity() {
                 "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                @Suppress("DEPRECATION")
-                allowUniversalAccessFromFileURLs = true
             }
         }
 
@@ -136,8 +129,6 @@ class MainActivity : AppCompatActivity() {
 
         web.webChromeClient = object : WebChromeClient() {
             override fun onPermissionRequest(request: PermissionRequest) {
-                // Snap requests video+audio capture. Ensure Android runtime perms
-                // first; if missing, queue the WebView grant behind the OS prompt.
                 runOnUiThread {
                     if (hasCameraAndAudio()) {
                         try { request.grant(request.resources) } catch (_: Exception) {}
@@ -237,10 +228,8 @@ class MainActivity : AppCompatActivity() {
     window.__snapWebInstalled = window.__snapWebInstalled || false;
 
     // ── DESKTOP VIEWPORT ──
-    // Snap serves the 3-pane web shell only above ~1200 CSS px.
-    // We pin the layout viewport at 1400 and let WebView's 77% scale fit it
-    // to the phone — the visible result is image-two's layout, no pinch,
-    // no re-zoom, no viewport rewrites after load.
+    // Snap serves the 3-pane shell only above ~1200 CSS px.
+    // Pin layout width at 1400, let WebView's 77% scale fit 1080px phone.
     function forceDesktopViewport() {
         if (window.__snapViewportSet) return;
         var m = document.querySelector('meta[name="viewport"]');
@@ -547,7 +536,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    // SNAP ENGINE — canvas-in-DOM, rAF frame push
+    // SNAP ENGINE
     // ═══════════════════════════════════════════════════════════════════
     function pickFile(accept) {
         return new Promise(function (resolve) {
@@ -681,9 +670,6 @@ class MainActivity : AppCompatActivity() {
     };
 
     function findCameraButton() {
-        // Snap's own "Click the Camera to send Snaps" button carries
-        // aria-label="Camera" / textContent="Click the Camera to send Snaps".
-        // Match that first — it's the one Snap expects to fire getUserMedia.
         var byText = document.querySelectorAll('button, [role="button"], [aria-label]');
         for (var i = 0; i < byText.length; i++) {
             var el = byText[i];
