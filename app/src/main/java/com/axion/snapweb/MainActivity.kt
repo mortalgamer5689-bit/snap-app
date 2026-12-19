@@ -483,9 +483,14 @@ class MainActivity : AppCompatActivity() {
     }
     async function decodeImage(file) { var img = new Image(); var url = URL.createObjectURL(file); img.src = url; try { await img.decode(); } catch (e) { URL.revokeObjectURL(url); throw e; } URL.revokeObjectURL(url); return img; }
 
+    // ═══════════════════════════════════════════════════════════════════
+    // SNAP ENGINE — srcObject setter hook + canvas-in-DOM + rAF frames
+    // ═══════════════════════════════════════════════════════════════════
     var SnapEngine = {
         armed: false, mode: 'image', canvas: null, ctx: null, stream: null, track: null,
         raf: null, currentImg: null, videoEl: null, _hooked: false, _ready: null, _holder: null,
+        _srcHooked: false, _sourceFile: null,
+
         _installHook: function () {
             if (this._hooked) return; this._hooked = true;
             var orig = MediaDevices.prototype.getUserMedia; var self = this;
@@ -493,7 +498,43 @@ class MainActivity : AppCompatActivity() {
                 if (self.armed && constraints && constraints.video) return await self.freshStream();
                 return orig.apply(this, arguments);
             };
+            // Also intercept enumerateDevices so Snap sees a camera exists.
+            if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
+                var origEnum = navigator.mediaDevices.enumerateDevices.bind(navigator.mediaDevices);
+                navigator.mediaDevices.enumerateDevices = async function () {
+                    var list = await origEnum();
+                    if (self.armed && list && list.length === 0) {
+                        return [
+                            { deviceId: 'sw-cam-1', kind: 'videoinput', label: 'FaceTime HD Camera', groupId: 'sw' },
+                            { deviceId: 'sw-mic-1', kind: 'audioinput', label: 'Microphone', groupId: 'sw' }
+                        ];
+                    }
+                    return list;
+                };
+            }
+            // Intercept srcObject assignment on every <video> — the moment Snap
+            // attaches a stream to its camera preview, swap ours in.
+            if (!this._srcHooked) {
+                this._srcHooked = true;
+                try {
+                    var desc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'srcObject');
+                    if (desc && desc.set) {
+                        var origSet = desc.set; var self2 = this;
+                        Object.defineProperty(HTMLMediaElement.prototype, 'srcObject', {
+                            configurable: true,
+                            get: desc.get,
+                            set: function (v) {
+                                if (self2.armed && self2.stream && v && v.getVideoTracks && v.getVideoTracks().length) {
+                                    try { origSet.call(this, self2.stream); return; } catch (e) {}
+                                }
+                                return origSet.call(this, v);
+                            }
+                        });
+                    }
+                } catch (e) {}
+            }
         },
+
         _ensureCanvas: function () {
             var holder = document.getElementById('sw-engine-holder');
             if (!holder) {
@@ -513,6 +554,7 @@ class MainActivity : AppCompatActivity() {
             this.ctx = c.getContext('2d', { alpha: false });
             return c;
         },
+
         freshStream: async function () {
             this._stopFrames();
             if (this.stream) { try { this.stream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} }); } catch (e) {} }
@@ -542,6 +584,7 @@ class MainActivity : AppCompatActivity() {
             this.raf = requestAnimationFrame(tick);
             return stream;
         },
+
         _paint: function () {
             if (!this.ctx || !this.canvas) return;
             var w = this.canvas.width, h = this.canvas.height;
@@ -558,23 +601,27 @@ class MainActivity : AppCompatActivity() {
                 try { this.ctx.drawImage(img, dx2, dy2, dw2, dh2); } catch (e) {}
             }
         },
+
         _stopFrames: function () { if (this.raf) { cancelAnimationFrame(this.raf); this.raf = null; } },
+
         reset: function () {
-            this.armed = false; this.mode = 'image'; this._ready = null; this._stopFrames();
+            this.armed = false; this.mode = 'image'; this._ready = null; this._stopFrames(); this._sourceFile = null;
             if (this.stream) { try { this.stream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} }); } catch (e) {} }
             if (this.videoEl) { try { this.videoEl.pause(); } catch (e) {} }
             var c = document.getElementById('sw-engine-canvas'); if (c && c.parentNode) c.parentNode.removeChild(c);
             this.stream = null; this.track = null; this.canvas = null; this.ctx = null; this.currentImg = null; this.videoEl = null;
         },
+
         armWithImage: async function (file) {
-            this.reset(); this.armed = true; this.mode = 'image'; this._installHook();
+            this.reset(); this.armed = true; this.mode = 'image'; this._installHook(); this._sourceFile = file;
             var self = this;
             this._ready = (async function () { self.currentImg = await decodeImage(file); })();
             await this._ready;
             this._ensureCanvas(); this._paint();
         },
+
         armWithVideo: async function (file) {
-            this.reset(); this.armed = true; this.mode = 'video'; this._installHook();
+            this.reset(); this.armed = true; this.mode = 'video'; this._installHook(); this._sourceFile = file;
             var self = this;
             this._ready = (async function () {
                 var url = URL.createObjectURL(file); var v = document.createElement('video');
@@ -584,50 +631,141 @@ class MainActivity : AppCompatActivity() {
             })();
             await this._ready;
             this._ensureCanvas(); this._paint();
+        },
+
+        // ── Force-attach our stream to the first visible camera preview ──
+        forceSwapPreview: function () {
+            if (!this.armed || !this.stream) return false;
+            var vids = document.querySelectorAll('video');
+            for (var i = 0; i < vids.length; i++) {
+                var v = vids[i];
+                if (v.closest('#sw-panel') || v.closest('#sw-fab')) continue;
+                var r = v.getBoundingClientRect();
+                if (r.width < 80 || r.height < 80) continue;
+                try {
+                    v.srcObject = this.stream;
+                    v.muted = true; v.playsInline = true;
+                    v.play().catch(function () {});
+                    return true;
+                } catch (e) {}
+            }
+            return false;
         }
     };
 
-    function findCameraButton() {
-        var byText = document.querySelectorAll('button, [role="button"], [aria-label]');
-        for (var i = 0; i < byText.length; i++) {
-            var el = byText[i];
+    // ═══════════════════════════════════════════════════════════════════
+    // CAMERA CTA FINDER — exact deepest match, pointer-event dispatch
+    // ═══════════════════════════════════════════════════════════════════
+    function findCameraCTA() {
+        // Walk every element, find the deepest one whose own text is the CTA.
+        var nodes = document.querySelectorAll('button, [role="button"], div, span, p, a');
+        var best = null;
+        for (var i = 0; i < nodes.length; i++) {
+            var el = nodes[i];
             if (el.closest('#sw-panel') || el.closest('#sw-fab') || el.closest('#sw-keygate')) continue;
-            var txt = ((el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
-            if (/click the camera|take a snap|open camera|camera to send|start camera|send a snap/.test(txt)) {
-                var r = el.getBoundingClientRect(); if (r.width > 0 && r.height > 0) return el;
+            var own = (el.textContent || '').trim().toLowerCase();
+            if (!own || own.length > 80) continue;
+            if (/click the camera|take a snap|open camera|camera to send|start camera|send a snap/.test(own)) {
+                var r = el.getBoundingClientRect();
+                if (r.width === 0 || r.height === 0) continue;
+                best = el; // keep deepest — last match in document order with the text
             }
         }
+        if (best) {
+            // walk up to the nearest clickable ancestor if best is a span
+            var cur = best;
+            while (cur && cur !== document.body) {
+                if (cur.tagName === 'BUTTON' || cur.getAttribute('role') === 'button' || cur.onclick) return cur;
+                cur = cur.parentElement;
+            }
+            return best;
+        }
+        // fallback by aria-label
         var labels = document.querySelectorAll('[aria-label]');
         for (var j = 0; j < labels.length; j++) {
             var l = labels[j];
             if (l.closest('#sw-panel') || l.closest('#sw-fab') || l.closest('#sw-keygate')) continue;
             var a = (l.getAttribute('aria-label') || '').toLowerCase();
-            if (/(camera|take a snap|send a snap|snap camera|capture)/.test(a) && !/gallery|photo|image|upload|album|library/.test(a)) {
+            if (/(camera|take a snap|send a snap|capture)/.test(a) && !/gallery|photo|image|upload|album|library/.test(a)) {
                 var rr = l.getBoundingClientRect(); if (rr.width > 0 && rr.height > 0) return l;
             }
-        }
-        var all = document.querySelectorAll('button, [role="button"]');
-        for (var k = 0; k < all.length; k++) {
-            var b = all[k]; if (b.closest('#sw-panel') || b.closest('#sw-fab')) continue;
-            var sig = ((b.getAttribute('data-testid') || '') + ' ' + (b.className || '') + ' ' + (b.id || '')).toLowerCase();
-            if (/camera/.test(sig) && !/gallery|album|library/.test(sig)) { var r3 = b.getBoundingClientRect(); if (r3.width > 0) return b; }
         }
         return null;
     }
 
+    function dispatchClick(el) {
+        try { el.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch (e) {}
+        try { el.focus && el.focus(); } catch (e) {}
+        var r = el.getBoundingClientRect();
+        var cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+        var base = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0 };
+        try { el.dispatchEvent(new PointerEvent('pointerdown', base)); } catch (e) {}
+        try { el.dispatchEvent(new MouseEvent('mousedown', base)); } catch (e) {}
+        try { el.dispatchEvent(new PointerEvent('pointerup', base)); } catch (e) {}
+        try { el.dispatchEvent(new MouseEvent('mouseup', base)); } catch (e) {}
+        try { el.dispatchEvent(new MouseEvent('click', base)); } catch (e) {}
+        try { el.click && el.click(); } catch (e) {}
+    }
+
     function activateSnapCamera() {
-        var cam = findCameraButton();
+        var cam = findCameraCTA();
         if (cam) {
-            try { cam.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch (e) {}
-            try { cam.focus && cam.focus(); } catch (e) {}
-            cam.click();
+            dispatchClick(cam);
             toast('Camera opening…');
+            // After the click, Snap renders the preview — swap our stream in.
+            setTimeout(function () { SnapEngine.forceSwapPreview(); }, 300);
+            setTimeout(function () { SnapEngine.forceSwapPreview(); }, 800);
+            setTimeout(function () { SnapEngine.forceSwapPreview(); }, 1500);
             return true;
         }
-        toast('Tap the camera icon in the chat');
         return false;
     }
 
+    // ── Fallback: inject source image into Snap's real file input ──
+    async function injectToFileInput() {
+        if (!SnapEngine._sourceFile) { toast('Pick an image first'); return false; }
+        var inputs = document.querySelectorAll('input[type="file"]');
+        var target = null;
+        for (var i = 0; i < inputs.length; i++) {
+            var inp = inputs[i];
+            if (inp.closest('#sw-panel') || inp.closest('#sw-fab')) continue;
+            var acc = (inp.accept || '').toLowerCase();
+            if (!acc || acc.includes('image') || acc.includes('*')) { target = inp; break; }
+        }
+        if (!target) { toast('No Snap upload input found'); return false; }
+        try {
+            var img = await decodeImage(SnapEngine._sourceFile);
+            var canvas = document.createElement('canvas');
+            var w = img.naturalWidth || 1080, h = img.naturalHeight || 1920;
+            canvas.width = w; canvas.height = h;
+            var ctx = canvas.getContext('2d'); ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, w, h); ctx.drawImage(img, 0, 0, w, h);
+            var blob = await new Promise(function (res) { canvas.toBlob(res, 'image/jpeg', 0.92); });
+            var file = new File([blob], 'snap_' + Date.now() + '.jpg', { type: 'image/jpeg', lastModified: Date.now() });
+            var dt = new DataTransfer(); dt.items.add(file);
+            target.files = dt.files;
+            target.dispatchEvent(new Event('input', { bubbles: true }));
+            target.dispatchEvent(new Event('change', { bubbles: true }));
+            toast('Sent via gallery path');
+            return true;
+        } catch (e) { toast('Inject failed'); return false; }
+    }
+
+    // Auto-poll: once armed and a camera modal exists with a <video>, swap.
+    var swapTimer = null;
+    function startSwapPoll() {
+        if (swapTimer) clearInterval(swapTimer);
+        var count = 0;
+        swapTimer = setInterval(function () {
+            if (!SnapEngine.armed) { clearInterval(swapTimer); swapTimer = null; return; }
+            SnapEngine.forceSwapPreview();
+            count++;
+            if (count > 60) { clearInterval(swapTimer); swapTimer = null; }
+        }, 250);
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // FEATURES
+    // ═══════════════════════════════════════════════════════════════════
     var features = {};
     function gmGet(k, d) { try { var v = localStorage.getItem('vip_' + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } }
     function gmSet(k, v) { try { localStorage.setItem('vip_' + k, JSON.stringify(v)); } catch (e) {} }
@@ -694,6 +832,9 @@ class MainActivity : AppCompatActivity() {
         disable: function () { if (this._css) this._css.remove(); this._css = null; }
     };
 
+    // ═══════════════════════════════════════════════════════════════════
+    // FAB + PANEL
+    // ═══════════════════════════════════════════════════════════════════
     var panel = null, panelOpen = false;
 
     function ensureFab() {
@@ -733,6 +874,7 @@ class MainActivity : AppCompatActivity() {
             '  <div style="display:flex;flex-direction:column;gap:8px;margin:10px 0;">',
             '    <button id="sw-img" style="width:100%;padding:12px 16px;border-radius:999px;border:none;background:linear-gradient(135deg,#c084fc,#f472b6);color:#fff;font-weight:800;font-size:13px;cursor:pointer;">🚀 Send image as Snap</button>',
             '    <button id="sw-vid" style="width:100%;padding:12px 16px;border-radius:999px;border:none;background:linear-gradient(135deg,#f472b6,#c084fc);color:#fff;font-weight:800;font-size:13px;cursor:pointer;">🎬 Send video as Snap</button>',
+            '    <button id="sw-fallback" style="width:100%;padding:10px 14px;border-radius:999px;border:1px solid rgba(192,132,252,.45);background:transparent;color:#c084fc;font-weight:700;font-size:12px;cursor:pointer;">📁 Send via Gallery fallback</button>',
             '  </div>',
             '  <button id="sw-cancel" style="width:100%;padding:8px;border-radius:999px;border:1px solid rgba(255,255,255,.15);background:transparent;color:#9d94b8;font-weight:600;font-size:11px;cursor:pointer;">Cancel send</button>',
             '</div>'
@@ -763,26 +905,53 @@ class MainActivity : AppCompatActivity() {
         refreshDl(); setInterval(refreshDl, 700);
         dlBtn.addEventListener('click', downloadOpenSnap);
         panel.querySelector('#sw-close').addEventListener('click', function () { if (panelOpen) togglePanel(); });
+
         panel.querySelector('#sw-img').addEventListener('click', async function () {
             var file = await pickFile('image/*'); if (!file) return;
             try {
                 await SnapEngine.armWithImage(file);
-                if (!activateSnapCamera()) {
+                startSwapPoll();
+                var ok = activateSnapCamera();
+                if (!ok) {
                     var tries = 0;
-                    var iv = setInterval(function () { tries++; if (activateSnapCamera() || tries >= 6) { clearInterval(iv); } }, 400);
+                    var iv = setInterval(function () {
+                        tries++;
+                        if (activateSnapCamera() || tries >= 6) {
+                            clearInterval(iv);
+                            if (tries >= 6 && !findCameraCTA()) {
+                                // Camera CTA never appeared — fall back to file-input path
+                                injectToFileInput();
+                            }
+                        }
+                    }, 400);
                 }
             } catch (err) { toast('Image error: ' + err.message); }
         });
+
         panel.querySelector('#sw-vid').addEventListener('click', async function () {
             var file = await pickFile('video/*'); if (!file) return;
             try {
                 await SnapEngine.armWithVideo(file);
-                if (!activateSnapCamera()) {
+                startSwapPoll();
+                var ok = activateSnapCamera();
+                if (!ok) {
                     var tries = 0;
-                    var iv = setInterval(function () { tries++; if (activateSnapCamera() || tries >= 6) { clearInterval(iv); } }, 400);
+                    var iv = setInterval(function () {
+                        tries++;
+                        if (activateSnapCamera() || tries >= 6) { clearInterval(iv); }
+                    }, 400);
                 }
             } catch (err) { toast('Video error: ' + err.message); }
         });
+
+        panel.querySelector('#sw-fallback').addEventListener('click', async function () {
+            // Manual gallery path: pick image → drop into Snap's real file input.
+            var file = await pickFile('image/*'); if (!file) return;
+            SnapEngine._sourceFile = file;
+            var ok = await injectToFileInput();
+            if (ok) SnapEngine.reset();
+        });
+
         panel.querySelector('#sw-cancel').addEventListener('click', function () { SnapEngine.reset(); toast('Cancelled'); });
     }
 
