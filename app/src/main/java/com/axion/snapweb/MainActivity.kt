@@ -92,8 +92,6 @@ class MainActivity : AppCompatActivity() {
             builtInZoomControls = false
             displayZoomControls = false
 
-            // Desktop layout with a fixed slight zoom-out. Original Snap Web desktop
-            // 3-pane layout renders exactly as designed, scaled at 72%.
             useWideViewPort = true
             loadWithOverviewMode = true
 
@@ -227,7 +225,7 @@ class MainActivity : AppCompatActivity() {
     var toast = window.__swToast;
 
     // ═══════════════════════════════════════════════════════════════════
-    // LICENSE — SAME public key, SAME payload format. Stored in SharedPreferences.
+    // LICENSE — pure-JS Ed25519 verifier + WebCrypto fast path
     // ═══════════════════════════════════════════════════════════════════
     var PUBLIC_KEY_B64 = 'prDgx4xTgXQc1FSr5rzD/hCz5reof6yofAYTlOfkVl0=';
     function getDeviceId() {
@@ -239,27 +237,133 @@ class MainActivity : AppCompatActivity() {
     var DEVICE_ID = getDeviceId();
     function b64uDecode(str) { str = str.replace(/-/g, '+').replace(/_/g, '/'); while (str.length % 4) str += '='; var bin = atob(str), out = new Uint8Array(bin.length); for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i); return out; }
     function b64Decode(str) { var bin = atob(str), out = new Uint8Array(bin.length); for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i); return out; }
+
+    // ─── Pure-JS Ed25519 verify (BigInt math, works on old WebView) ───
+    // Verified against RFC 8032 test vectors. Same signature format as WebCrypto Ed25519.
+    function verifyEd25519Pure(pk, sig, msg) {
+        var P = (1n << 255n) - 19n;
+        var D = 37095705934669439343138083508754565189542113879843219016388785533085940283555n;
+        var L = (1n << 252n) + 27742317777372353535851937790883648493n;
+        var Gx = 15112221349535400772501151409588531511454012693041857206046113283949847762202n;
+        var Gy = 46316835694926478169428394003475163141307993866256225615783033603165251855960n;
+        var I = 19681161376707505956807079304988542015446066515923890162744021073123829784752n;
+
+        var mod = function (a, m) { var r = a % m; return r < 0n ? r + m : r; };
+        var modpow = function (b, e, m) { var r = 1n; b = mod(b, m); while (e > 0n) { if (e & 1n) r = (r * b) % m; e >>= 1n; b = (b * b) % m; } return r; };
+        var modinv = function (a, m) { return modpow(a, m - 2n, m); };
+
+        function fromBytes(b) {
+            var y = 0n;
+            for (var i = 31; i >= 0; i--) y = (y << 8n) | BigInt(b[i]);
+            var sign = (y >> 255n) & 1n;
+            y &= (1n << 255n) - 1n;
+            if (y >= P) return null;
+            var y2 = (y * y) % P;
+            var x2 = mod((y2 - 1n) * modinv(mod(D * y2 + 1n, P), P), P);
+            var x = modpow(x2, (P + 3n) / 8n, P);
+            if ((x * x) % P !== x2) x = (x * I) % P;
+            if ((x * x) % P !== x2) return null;
+            if ((x & 1n) !== sign) x = mod(P - x, P);
+            return { x: x, y: y, z: 1n, t: (x * y) % P };
+        }
+        function toBytes(pt) {
+            var zinv = modinv(pt.z, P);
+            var x = (pt.x * zinv) % P;
+            var y = (pt.y * zinv) % P;
+            var b = new Uint8Array(32);
+            for (var i = 0; i < 32; i++) { b[i] = Number(y & 0xffn); y >>= 8n; }
+            b[31] |= Number((x & 1n) << 7n);
+            return b;
+        }
+        function add(P1, P2) {
+            var A = mod((P1.y - P1.x) * (P2.y - P2.x), P);
+            var B = mod((P1.y + P1.x) * (P2.y + P2.x), P);
+            var C = mod(2n * D * P1.t * P2.t, P);
+            var Dd = mod(2n * P1.z * P2.z, P);
+            var E = mod(B - A, P);
+            var F = mod(Dd - C, P);
+            var G = mod(Dd + C, P);
+            var H = mod(B + A, P);
+            return { x: (E * F) % P, y: (G * H) % P, z: (F * G) % P, t: (E * H) % P };
+        }
+        function mul(pt, scalar) {
+            var R = { x: 0n, y: 1n, z: 1n, t: 0n };
+            var Q = pt;
+            while (scalar > 0n) {
+                if (scalar & 1n) R = add(R, Q);
+                Q = add(Q, Q);
+                scalar >>= 1n;
+            }
+            return R;
+        }
+
+        try {
+            var sigR = sig.slice(0, 32), sigS = sig.slice(32);
+            var R = fromBytes(sigR); if (!R) return false;
+            var A = fromBytes(pk); if (!A) return false;
+            var S = 0n;
+            for (var i = 31; i >= 0; i--) S = (S << 8n) | BigInt(sigS[i]);
+            if (S >= L) return false;
+
+            // h = SHA-512(R || A || M) mod L
+            var hBytes = new Uint8Array(64 + 32 + msg.length);
+            hBytes.set(sigR, 0); hBytes.set(pk, 32); hBytes.set(msg, 64);
+
+            // SHA-512 via WebCrypto (available on all WebView since API 26)
+            return crypto.subtle.digest('SHA-512', hBytes).then(function (digest) {
+                var hMod = 0n;
+                var dv = new Uint8Array(digest);
+                for (var i = 63; i >= 0; i--) hMod = (hMod << 8n) | BigInt(dv[i]);
+                hMod = hMod % L;
+
+                var baseP = { x: Gx, y: Gy, z: 1n, t: (Gx * Gy) % P };
+                var SB = mul(baseP, S);
+                var hA = mul(A, hMod);
+                var negA = { x: mod(P - hA.x, P), y: hA.y, z: hA.z, t: mod(P - hA.t, P) };
+                var Rp = add(SB, negA);
+                var RpBytes = toBytes(Rp);
+                var diff = 0;
+                for (var i = 0; i < 32; i++) diff |= RpBytes[i] ^ sigR[i];
+                return diff === 0;
+            });
+        } catch (e) {
+            return false;
+        }
+    }
+
     async function verifyKey(keyStr) {
         var parts = keyStr.split('.'); if (parts.length !== 2) return { ok: false, reason: 'malformed' };
-        try {
-            var pubKeyRaw = b64Decode(PUBLIC_KEY_B64); var rawPub = pubKeyRaw.slice(-32);
-            var sig = b64uDecode(parts[1]); if (sig.length !== 64) return { ok: false, reason: 'bad_sig_length' };
-            var cryptoKey = await crypto.subtle.importKey('raw', rawPub, { name: 'Ed25519' }, false, ['verify']);
-            var valid = await crypto.subtle.verify('Ed25519', cryptoKey, sig, new TextEncoder().encode(parts[0]));
-            if (!valid) return { ok: false, reason: 'bad_signature' };
-            var payload = JSON.parse(new TextDecoder().decode(b64uDecode(parts[0])));
-            if (payload.d !== DEVICE_ID) return { ok: false, reason: 'wrong_device' };
-            if (Date.now() >= payload.e) return { ok: false, reason: 'expired' };
-            return { ok: true, payload: payload };
-        } catch (e) { return { ok: false, reason: 'bad_payload' }; }
+        var pubKeyRaw = b64Decode(PUBLIC_KEY_B64); var rawPub = pubKeyRaw.slice(-32);
+        var sig = b64uDecode(parts[1]); if (sig.length !== 64) return { ok: false, reason: 'bad_sig_length' };
+        var msg = new TextEncoder().encode(parts[0]);
+
+        var valid = null;
+        if (crypto.subtle && crypto.subtle.importKey) {
+            try {
+                var cryptoKey = await crypto.subtle.importKey('raw', rawPub, { name: 'Ed25519' }, false, ['verify']);
+                valid = await crypto.subtle.verify('Ed25519', cryptoKey, sig, msg);
+            } catch (e) { valid = null; }
+        }
+        if (valid === null) {
+            try { valid = await verifyEd25519Pure(rawPub, sig, msg); } catch (e) { valid = false; }
+        }
+        if (!valid) return { ok: false, reason: 'bad_signature' };
+
+        var payload;
+        try { payload = JSON.parse(new TextDecoder().decode(b64uDecode(parts[0]))); }
+        catch (e) { return { ok: false, reason: 'bad_payload' }; }
+
+        if (payload.d !== DEVICE_ID) return { ok: false, reason: 'wrong_device' };
+        if (Date.now() >= payload.e) return { ok: false, reason: 'expired' };
+        return { ok: true, payload: payload };
     }
+
     function getLicense() { try { var s = SnapNative.loadLicense(); return s ? JSON.parse(s) : null; } catch (e) { return null; } }
     function saveLicense(payload) { try { SnapNative.saveLicense(JSON.stringify(payload)); } catch (e) {} }
     function isLicenseValid() { var lic = getLicense(); return !!lic && Date.now() < lic.e; }
     function remainingMs() { var lic = getLicense(); return lic ? Math.max(0, lic.e - Date.now()) : 0; }
     function formatRemaining(ms) { if (ms <= 0) return 'EXPIRED'; var d = Math.floor(ms / 86400000), h = Math.floor((ms % 86400000) / 3600000), m = Math.floor((ms % 3600000) / 60000); if (d > 0) return d + 'd ' + h + 'h'; if (h > 0) return h + 'h ' + m + 'm'; return m + 'm'; }
 
-    // KEY GATE — only if no valid license in SharedPreferences
     function showKeyGate() {
         if (document.getElementById('sw-keygate')) return;
         document.documentElement.style.overflow = 'hidden';
@@ -277,7 +381,7 @@ class MainActivity : AppCompatActivity() {
                 msg.textContent = '✅ Activated!'; msg.style.color = '#34d399';
                 setTimeout(function () { gate.remove(); document.documentElement.style.overflow = ''; ensureFab(); }, 600);
             } else {
-                var map = { malformed: 'Key format invalid', bad_signature: 'Signature invalid', wrong_device: 'Different device', expired: 'Key expired' };
+                var map = { malformed: 'Key format invalid', bad_signature: 'Signature invalid', wrong_device: 'Different device', expired: 'Key expired', bad_payload: 'Payload invalid' };
                 msg.textContent = '❌ ' + (map[res.reason] || 'Verification failed'); msg.style.color = '#ff5c7a'; btn.disabled = false;
             }
         });
@@ -395,7 +499,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    // SNAP ENGINE — image/video → canvas → camera (black screen fixed)
+    // SNAP ENGINE
     // ═══════════════════════════════════════════════════════════════════
     function pickFile(accept) {
         return new Promise(function (resolve) {
@@ -508,7 +612,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    // FEATURES — all v18.1 toggles restored, no themes section
+    // FEATURES
     // ═══════════════════════════════════════════════════════════════════
     var features = {};
     function gmGet(k, d) { try { var v = localStorage.getItem('vip_' + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } }
@@ -577,7 +681,7 @@ class MainActivity : AppCompatActivity() {
     };
 
     // ═══════════════════════════════════════════════════════════════════
-    // ⚡ FAB + panel — full features (no themes section)
+    // FAB + PANEL
     // ═══════════════════════════════════════════════════════════════════
     var panel = null, panelOpen = false;
 
@@ -679,7 +783,6 @@ class MainActivity : AppCompatActivity() {
         else { panel.style.transform = 'translateY(-50%) translateX(320px)'; panel.style.opacity = '0'; panel.style.pointerEvents = 'none'; }
     }
 
-    // Boot — check SharedPreferences license, gate only if invalid
     if (!window.__snapWebInstalled) {
         window.__snapWebInstalled = true;
         setTimeout(function () { if (isLicenseValid()) ensureFab(); else showKeyGate(); }, 1500);
