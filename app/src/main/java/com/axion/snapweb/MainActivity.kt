@@ -57,7 +57,15 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("snapweb", MODE_PRIVATE)
 
-        ensureRuntimePerms()
+        val perms = mutableListOf<String>()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)
+            perms += Manifest.permission.CAMERA
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+            perms += Manifest.permission.RECORD_AUDIO
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            perms += Manifest.permission.POST_NOTIFICATIONS
+        if (perms.isNotEmpty()) permLauncher.launch(perms.toTypedArray())
 
         window.statusBarColor = Color.TRANSPARENT
         window.navigationBarColor = Color.TRANSPARENT
@@ -83,17 +91,13 @@ class MainActivity : AppCompatActivity() {
             setSupportZoom(false)
             builtInZoomControls = false
             displayZoomControls = false
-
             useWideViewPort = true
             loadWithOverviewMode = true
             setInitialScale(77)
-
             cacheMode = WebSettings.LOAD_DEFAULT
             userAgentString = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
                 "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-            }
+            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         }
 
         web.webViewClient = object : WebViewClient() {
@@ -117,13 +121,7 @@ class MainActivity : AppCompatActivity() {
 
         web.webChromeClient = object : WebChromeClient() {
             override fun onPermissionRequest(request: PermissionRequest) {
-                runOnUiThread {
-                    if (hasCameraAndAudio()) {
-                        try { request.grant(request.resources) } catch (_: Exception) {}
-                    } else {
-                        ensureRuntimePerms()
-                    }
-                }
+                request.grant(request.resources)
             }
             override fun onShowFileChooser(
                 webView: WebView,
@@ -182,24 +180,6 @@ class MainActivity : AppCompatActivity() {
         web.loadUrl("https://web.snapchat.com/web/")
     }
 
-    private fun hasCameraAndAudio(): Boolean {
-        val cam = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-        val aud = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        return cam && aud
-    }
-
-    private fun ensureRuntimePerms() {
-        val perms = mutableListOf<String>()
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)
-            perms += Manifest.permission.CAMERA
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
-            perms += Manifest.permission.RECORD_AUDIO
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
-            perms += Manifest.permission.POST_NOTIFICATIONS
-        if (perms.isNotEmpty()) permLauncher.launch(perms.toTypedArray())
-    }
-
     private fun handleBack() {
         web.evaluateJavascript(
             "(function(){ if (window.__snapNav && window.__snapNav.back()) return 'handled'; return 'fallthrough'; })();"
@@ -213,7 +193,6 @@ class MainActivity : AppCompatActivity() {
         private const val BRIDGE_JS = """
 (function () {
     window.__snapWebInstalled = window.__snapWebInstalled || false;
-
     function forceDesktopViewport() {
         if (window.__snapViewportSet) return;
         var m = document.querySelector('meta[name="viewport"]');
@@ -229,17 +208,13 @@ class MainActivity : AppCompatActivity() {
     }
     if (document.head) forceDesktopViewport();
     else document.addEventListener('DOMContentLoaded', forceDesktopViewport, { once: true });
-
     if (!window.__snapGesturesBound) {
         window.__snapGesturesBound = true;
-        ['gesturestart','gesturechange','gestureend'].forEach(function (ev) {
-            document.addEventListener(ev, function (e) { e.preventDefault(); }, { passive: false });
-        });
+        ['gesturestart','gesturechange','gestureend'].forEach(function (ev) { document.addEventListener(ev, function (e) { e.preventDefault(); }, { passive: false }); });
         document.addEventListener('dblclick', function (e) { e.preventDefault(); }, { passive: false });
         window.addEventListener('wheel', function (e) { if (e.ctrlKey) e.preventDefault(); }, { passive: false });
         window.addEventListener('keydown', function (e) { if ((e.ctrlKey || e.metaKey) && (e.key === '+' || e.key === '=' || e.key === '-' || e.key === '_' || e.key === '0')) e.preventDefault(); }, { capture: true, passive: false });
     }
-
     window.__swToast = window.__swToast || function (msg) {
         var t = document.getElementById('sw-toast'); if (t) t.remove();
         t = document.createElement('div'); t.id = 'sw-toast'; t.textContent = msg;
@@ -266,11 +241,9 @@ class MainActivity : AppCompatActivity() {
         var Gx = 15112221349535400772501151409588531511454012693041857206046113283949847762202n;
         var Gy = 46316835694926478169428394003475163141307993866256225615783033603165251855960n;
         var I = 19681161376707505956807079304988542015446066515923890162744021073123829784752n;
-
         var mod = function (a, m) { var r = a % m; return r < 0n ? r + m : r; };
         var modpow = function (b, e, m) { var r = 1n; b = mod(b, m); while (e > 0n) { if (e & 1n) r = (r * b) % m; e >>= 1n; b = (b * b) % m; } return r; };
         var modinv = function (a, m) { return modpow(a, m - 2n, m); };
-
         function fromBytes(b) {
             var y = 0n;
             for (var i = 31; i >= 0; i--) y = (y << 8n) | BigInt(b[i]);
@@ -315,7 +288,6 @@ class MainActivity : AppCompatActivity() {
             }
             return R;
         }
-
         try {
             var sigR = sig.slice(0, 32), sigS = sig.slice(32);
             var R = fromBytes(sigR); if (!R) return false;
@@ -323,16 +295,13 @@ class MainActivity : AppCompatActivity() {
             var S = 0n;
             for (var i = 31; i >= 0; i--) S = (S << 8n) | BigInt(sigS[i]);
             if (S >= L) return false;
-
             var hBytes = new Uint8Array(64 + 32 + msg.length);
             hBytes.set(sigR, 0); hBytes.set(pk, 32); hBytes.set(msg, 64);
-
             return crypto.subtle.digest('SHA-512', hBytes).then(function (digest) {
                 var hMod = 0n;
                 var dv = new Uint8Array(digest);
                 for (var i = 63; i >= 0; i--) hMod = (hMod << 8n) | BigInt(dv[i]);
                 hMod = hMod % L;
-
                 var baseP = { x: Gx, y: Gy, z: 1n, t: (Gx * Gy) % P };
                 var SB = mul(baseP, S);
                 var hA = mul(A, hMod);
@@ -343,9 +312,7 @@ class MainActivity : AppCompatActivity() {
                 for (var i = 0; i < 32; i++) diff |= RpBytes[i] ^ sigR[i];
                 return diff === 0;
             });
-        } catch (e) {
-            return false;
-        }
+        } catch (e) { return false; }
     }
 
     async function verifyKey(keyStr) {
@@ -353,7 +320,6 @@ class MainActivity : AppCompatActivity() {
         var pubKeyRaw = b64Decode(PUBLIC_KEY_B64); var rawPub = pubKeyRaw.slice(-32);
         var sig = b64uDecode(parts[1]); if (sig.length !== 64) return { ok: false, reason: 'bad_sig_length' };
         var msg = new TextEncoder().encode(parts[0]);
-
         var valid = false;
         if (crypto.subtle && crypto.subtle.importKey) {
             try {
@@ -362,15 +328,11 @@ class MainActivity : AppCompatActivity() {
                 if (wc === true) valid = true;
             } catch (e) { }
         }
-        if (!valid) {
-            try { valid = await verifyEd25519Pure(rawPub, sig, msg); } catch (e) { valid = false; }
-        }
+        if (!valid) { try { valid = await verifyEd25519Pure(rawPub, sig, msg); } catch (e) { valid = false; } }
         if (!valid) return { ok: false, reason: 'bad_signature' };
-
         var payload;
         try { payload = JSON.parse(new TextDecoder().decode(b64uDecode(parts[0]))); }
         catch (e) { return { ok: false, reason: 'bad_payload' }; }
-
         if (payload.d !== DEVICE_ID) return { ok: false, reason: 'wrong_device' };
         if (Date.now() >= payload.e) return { ok: false, reason: 'expired' };
         return { ok: true, payload: payload };
@@ -524,7 +486,6 @@ class MainActivity : AppCompatActivity() {
     var SnapEngine = {
         armed: false, mode: 'image', canvas: null, ctx: null, stream: null, track: null,
         raf: null, currentImg: null, videoEl: null, _hooked: false, _ready: null, _holder: null,
-
         _installHook: function () {
             if (this._hooked) return; this._hooked = true;
             var orig = MediaDevices.prototype.getUserMedia; var self = this;
@@ -533,7 +494,6 @@ class MainActivity : AppCompatActivity() {
                 return orig.apply(this, arguments);
             };
         },
-
         _ensureCanvas: function () {
             var holder = document.getElementById('sw-engine-holder');
             if (!holder) {
@@ -553,19 +513,13 @@ class MainActivity : AppCompatActivity() {
             this.ctx = c.getContext('2d', { alpha: false });
             return c;
         },
-
         freshStream: async function () {
             this._stopFrames();
             if (this.stream) { try { this.stream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} }); } catch (e) {} }
             if (this._ready) { try { await this._ready; } catch (e) {} }
-
             var c = this._ensureCanvas();
             this._paint();
-
-            if (this.mode === 'video' && this.videoEl) {
-                try { this.videoEl.currentTime = 0; this.videoEl.loop = true; await this.videoEl.play(); } catch (e) {}
-            }
-
+            if (this.mode === 'video' && this.videoEl) { try { this.videoEl.currentTime = 0; this.videoEl.loop = true; await this.videoEl.play(); } catch (e) {} }
             var stream = c.captureStream(0);
             var track = stream.getVideoTracks()[0];
             if (track) {
@@ -576,10 +530,8 @@ class MainActivity : AppCompatActivity() {
                 try { Object.defineProperty(track, 'label', { get: function () { return 'FaceTime HD Camera'; } }); } catch (e) {}
             }
             this.stream = stream; this.track = track;
-
             this._paint();
             if (track && typeof track.requestFrame === 'function') { try { track.requestFrame(); } catch (e) {} }
-
             var self = this;
             function tick() {
                 if (!self.canvas) { self.raf = null; return; }
@@ -588,10 +540,8 @@ class MainActivity : AppCompatActivity() {
                 self.raf = requestAnimationFrame(tick);
             }
             this.raf = requestAnimationFrame(tick);
-
             return stream;
         },
-
         _paint: function () {
             if (!this.ctx || !this.canvas) return;
             var w = this.canvas.width, h = this.canvas.height;
@@ -608,9 +558,7 @@ class MainActivity : AppCompatActivity() {
                 try { this.ctx.drawImage(img, dx2, dy2, dw2, dh2); } catch (e) {}
             }
         },
-
         _stopFrames: function () { if (this.raf) { cancelAnimationFrame(this.raf); this.raf = null; } },
-
         reset: function () {
             this.armed = false; this.mode = 'image'; this._ready = null; this._stopFrames();
             if (this.stream) { try { this.stream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} }); } catch (e) {} }
@@ -618,7 +566,6 @@ class MainActivity : AppCompatActivity() {
             var c = document.getElementById('sw-engine-canvas'); if (c && c.parentNode) c.parentNode.removeChild(c);
             this.stream = null; this.track = null; this.canvas = null; this.ctx = null; this.currentImg = null; this.videoEl = null;
         },
-
         armWithImage: async function (file) {
             this.reset(); this.armed = true; this.mode = 'image'; this._installHook();
             var self = this;
@@ -626,7 +573,6 @@ class MainActivity : AppCompatActivity() {
             await this._ready;
             this._ensureCanvas(); this._paint();
         },
-
         armWithVideo: async function (file) {
             this.reset(); this.armed = true; this.mode = 'video'; this._installHook();
             var self = this;
@@ -755,7 +701,6 @@ class MainActivity : AppCompatActivity() {
         var fab = document.createElement('div'); fab.id = 'sw-fab'; fab.textContent = '⚡';
         fab.style.cssText = 'position:fixed;top:50%;right:14px;width:44px;height:44px;border-radius:50%;background:linear-gradient(135deg,#c084fc,#f472b6);color:#fff;font-size:20px;line-height:44px;text-align:center;cursor:pointer;box-shadow:0 4px 16px rgba(192,132,252,.6),0 0 0 1px rgba(255,255,255,.15) inset;z-index:2147483646;user-select:none;touch-action:none;';
         document.documentElement.appendChild(fab);
-
         var startX = 0, startY = 0, startLeft = 0, startTop = 0, dragging = false, moved = false;
         function onStart(e) { var pt = e.touches ? e.touches[0] : e; startX = pt.clientX; startY = pt.clientY; var r = fab.getBoundingClientRect(); startLeft = r.left; startTop = r.top; dragging = true; moved = false; e.preventDefault(); }
         function onMove(e) { if (!dragging) return; var pt = e.touches ? e.touches[0] : e; var dx = pt.clientX - startX, dy = pt.clientY - startY; if (Math.abs(dx) > 5 || Math.abs(dy) > 5) moved = true; fab.style.left = Math.max(6, Math.min(window.innerWidth - 50, startLeft + dx)) + 'px'; fab.style.top = Math.max(6, Math.min(window.innerHeight - 50, startTop + dy)) + 'px'; fab.style.right = 'auto'; e.preventDefault(); }
@@ -766,7 +711,6 @@ class MainActivity : AppCompatActivity() {
         fab.addEventListener('mousedown', onStart);
         document.addEventListener('mousemove', onMove);
         document.addEventListener('mouseup', onEnd);
-
         buildPanel();
     }
 
@@ -774,7 +718,6 @@ class MainActivity : AppCompatActivity() {
         if (document.getElementById('sw-panel')) return;
         panel = document.createElement('div'); panel.id = 'sw-panel';
         panel.style.cssText = 'position:fixed;top:50%;right:70px;transform:translateY(-50%) translateX(320px);width:260px;background:linear-gradient(145deg,rgba(24,20,34,.96),rgba(10,8,14,.98));border:1px solid rgba(192,132,252,.5);border-radius:20px;box-shadow:0 24px 70px -18px rgba(0,0,0,.85),0 0 36px -10px rgba(192,132,252,.5);color:#f5f3ff;font-family:-apple-system,Roboto,sans-serif;font-size:13px;z-index:2147483647;overflow:hidden;transition:transform .25s cubic-bezier(.22,1,.36,1),opacity .2s;opacity:0;pointer-events:none;';
-
         panel.innerHTML = [
             '<div style="display:flex;align-items:center;gap:8px;padding:12px 14px;border-bottom:1px solid rgba(192,132,252,.4);">',
             '  <div style="width:28px;height:28px;border-radius:50%;background:radial-gradient(circle at 30% 30%,#f472b6,#c084fc);display:flex;align-items:center;justify-content:center;font-size:14px;">⚡</div>',
@@ -795,11 +738,9 @@ class MainActivity : AppCompatActivity() {
             '</div>'
         ].join('');
         document.documentElement.appendChild(panel);
-
         var style = document.createElement('style'); style.id = 'sw-panel-css';
         style.textContent = '#sw-panel .vip-row{display:flex;justify-content:space-between;align-items:center;padding:9px 14px;margin:5px 0;border-radius:999px;cursor:pointer;background:rgba(255,255,255,.035);border:1px solid transparent;transition:all .18s;}#sw-panel .vip-row:hover{background:rgba(255,255,255,.08);border-color:rgba(192,132,252,.5);}#sw-panel .vip-row.on{background:linear-gradient(90deg,rgba(192,132,252,.22),rgba(244,114,182,.1));border-color:rgba(192,132,252,.5);}#sw-panel .vip-label{font-weight:600;font-size:12px;}#sw-panel .vip-toggle{width:38px;height:20px;border-radius:999px;background:rgba(255,255,255,.1);position:relative;transition:background .22s;flex-shrink:0;}#sw-panel .vip-toggle::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#9d94b8;transition:transform .26s cubic-bezier(.22,1,.36,1),background .22s;}#sw-panel .vip-row.on .vip-toggle{background:linear-gradient(135deg,#c084fc,#f472b6);}#sw-panel .vip-row.on .vip-toggle::after{transform:translateX(18px);background:#fff;}';
         document.head.appendChild(style);
-
         var rows = panel.querySelector('#sw-rows');
         var persisted = {}; try { persisted = JSON.parse(gmGet('features_state', '{}')); } catch (e) {}
         Object.keys(features).forEach(function (key) {
@@ -814,46 +755,34 @@ class MainActivity : AppCompatActivity() {
             });
             rows.appendChild(row);
         });
-
         var timerEl = panel.querySelector('#sw-timer');
         function updateTimer() { if (!isLicenseValid()) { if (panel) panel.remove(); showKeyGate(); return; } timerEl.textContent = 'TIME LEFT · ' + formatRemaining(remainingMs()); }
         updateTimer(); setInterval(updateTimer, 30000);
-
         var dlBtn = panel.querySelector('#sw-dl');
         function refreshDl() { dlBtn.disabled = !isSnapViewerOpen(); dlBtn.style.opacity = dlBtn.disabled ? '.45' : '1'; }
         refreshDl(); setInterval(refreshDl, 700);
         dlBtn.addEventListener('click', downloadOpenSnap);
-
         panel.querySelector('#sw-close').addEventListener('click', function () { if (panelOpen) togglePanel(); });
-
         panel.querySelector('#sw-img').addEventListener('click', async function () {
             var file = await pickFile('image/*'); if (!file) return;
             try {
                 await SnapEngine.armWithImage(file);
                 if (!activateSnapCamera()) {
                     var tries = 0;
-                    var iv = setInterval(function () {
-                        tries++;
-                        if (activateSnapCamera() || tries >= 6) { clearInterval(iv); }
-                    }, 400);
+                    var iv = setInterval(function () { tries++; if (activateSnapCamera() || tries >= 6) { clearInterval(iv); } }, 400);
                 }
             } catch (err) { toast('Image error: ' + err.message); }
         });
-
         panel.querySelector('#sw-vid').addEventListener('click', async function () {
             var file = await pickFile('video/*'); if (!file) return;
             try {
                 await SnapEngine.armWithVideo(file);
                 if (!activateSnapCamera()) {
                     var tries = 0;
-                    var iv = setInterval(function () {
-                        tries++;
-                        if (activateSnapCamera() || tries >= 6) { clearInterval(iv); }
-                    }, 400);
+                    var iv = setInterval(function () { tries++; if (activateSnapCamera() || tries >= 6) { clearInterval(iv); } }, 400);
                 }
             } catch (err) { toast('Video error: ' + err.message); }
         });
-
         panel.querySelector('#sw-cancel').addEventListener('click', function () { SnapEngine.reset(); toast('Cancelled'); });
     }
 
