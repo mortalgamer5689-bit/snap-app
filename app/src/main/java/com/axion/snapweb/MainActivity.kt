@@ -34,22 +34,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var prefs: android.content.SharedPreferences
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var redirectOnce = false
-    private var pendingPermissionRequest: PermissionRequest? = null
 
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { result ->
-        val req = pendingPermissionRequest
-        if (req != null) {
-            val granted = result.values.all { it }
-            if (granted) {
-                try { req.grant(req.resources) } catch (_: Exception) {}
-            } else {
-                try { req.deny() } catch (_: Exception) {}
-            }
-            pendingPermissionRequest = null
-        }
-    }
+    ) { }
 
     private val fileChooser = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -133,7 +121,6 @@ class MainActivity : AppCompatActivity() {
                     if (hasCameraAndAudio()) {
                         try { request.grant(request.resources) } catch (_: Exception) {}
                     } else {
-                        pendingPermissionRequest = request
                         ensureRuntimePerms()
                     }
                 }
@@ -227,9 +214,6 @@ class MainActivity : AppCompatActivity() {
 (function () {
     window.__snapWebInstalled = window.__snapWebInstalled || false;
 
-    // ── DESKTOP VIEWPORT ──
-    // Snap serves the 3-pane shell only above ~1200 CSS px.
-    // Pin layout width at 1400, let WebView's 77% scale fit 1080px phone.
     function forceDesktopViewport() {
         if (window.__snapViewportSet) return;
         var m = document.querySelector('meta[name="viewport"]');
@@ -264,9 +248,6 @@ class MainActivity : AppCompatActivity() {
     };
     var toast = window.__swToast;
 
-    // ═══════════════════════════════════════════════════════════════════
-    // LICENSE
-    // ═══════════════════════════════════════════════════════════════════
     var PUBLIC_KEY_B64 = 'prDgx4xTgXQc1FSr5rzD/hCz5reof6yofAYTlOfkVl0=';
     function getDeviceId() {
         var id = null;
@@ -379,7 +360,7 @@ class MainActivity : AppCompatActivity() {
                 var cryptoKey = await crypto.subtle.importKey('raw', rawPub, { name: 'Ed25519' }, false, ['verify']);
                 var wc = await crypto.subtle.verify('Ed25519', cryptoKey, sig, msg);
                 if (wc === true) valid = true;
-            } catch (e) { /* fall through */ }
+            } catch (e) { }
         }
         if (!valid) {
             try { valid = await verifyEd25519Pure(rawPub, sig, msg); } catch (e) { valid = false; }
@@ -425,9 +406,6 @@ class MainActivity : AppCompatActivity() {
         input.addEventListener('keydown', function (e) { if (e.key === 'Enter') btn.click(); });
     }
 
-    // ═══════════════════════════════════════════════════════════════════
-    // NAME EXTRACTION
-    // ═══════════════════════════════════════════════════════════════════
     function sanitizeFilename(name) { return String(name || 'unknown').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/\s+/g, '_').replace(/^\.+|\.+$/g, '').slice(0, 40) || 'unknown'; }
     var NAME_BLOCKLIST = /^(you|me|snapchat|snap|new chat|chat|search|web|saved in chat|team snapchat|story|view|reply|send a chat|type a message|add a caption|tap to view|open|delivered|sent|received|opened|see who viewed|see who viewed.*|screenshotted|saved|deleted|send|share|close|back|next|previous|reply to|add to|report|download|copy link|more options|options|menu|settings|profile|friends|stories|spotlight|discover|notification|notifications|conversation|messages|new message|new snap|tap to view|tap to start|follow|added|pending|accept|decline|block|mute|unmute|pin|unpin|mark as read|mark as unread|delete|forward|forwarded|photo|video|from camera roll|camera roll|emoji|sticker|gif|text|draw|edit|send|post|save|upload|tap to load|loading|loading\.\.\.|scroll for more|see more|see all|view all|today|yesterday|tomorrow|now|just now|sunday|monday|tuesday|wednesday|thursday|friday|saturday|january|february|march|april|may|june|july|august|september|october|november|december)$/i;
     var DATE_SHAPE_PATTERNS = [/^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}/, /^\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}/, /^\d{1,2}\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)/i, /^(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w*\s+\d{1,2}/i, /^\d{1,2}:\d{2}/, /^\d+\s*(s|m|h|d|w|mo|y)\s*(ago)?$/i];
@@ -474,9 +452,6 @@ class MainActivity : AppCompatActivity() {
         var cached = getLastKnownSender(); if (cached) return cached; return 'unknown';
     }
 
-    // ═══════════════════════════════════════════════════════════════════
-    // MEDIA
-    // ═══════════════════════════════════════════════════════════════════
     async function fetchBlob(src) {
         if (!src) throw new Error('no src');
         if (src.startsWith('data:') || src.startsWith('blob:')) { var r = await fetch(src); return r.blob(); }
@@ -535,9 +510,6 @@ class MainActivity : AppCompatActivity() {
         } catch (e) { toast('Download failed'); }
     }
 
-    // ═══════════════════════════════════════════════════════════════════
-    // SNAP ENGINE
-    // ═══════════════════════════════════════════════════════════════════
     function pickFile(accept) {
         return new Promise(function (resolve) {
             var input = document.createElement('input'); input.type = 'file'; input.accept = accept;
@@ -710,9 +682,6 @@ class MainActivity : AppCompatActivity() {
         return false;
     }
 
-    // ═══════════════════════════════════════════════════════════════════
-    // FEATURES
-    // ═══════════════════════════════════════════════════════════════════
     var features = {};
     function gmGet(k, d) { try { var v = localStorage.getItem('vip_' + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } }
     function gmSet(k, v) { try { localStorage.setItem('vip_' + k, JSON.stringify(v)); } catch (e) {} }
@@ -779,9 +748,6 @@ class MainActivity : AppCompatActivity() {
         disable: function () { if (this._css) this._css.remove(); this._css = null; }
     };
 
-    // ═══════════════════════════════════════════════════════════════════
-    // FAB + PANEL
-    // ═══════════════════════════════════════════════════════════════════
     var panel = null, panelOpen = false;
 
     function ensureFab() {
