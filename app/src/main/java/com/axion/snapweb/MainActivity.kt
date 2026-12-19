@@ -337,14 +337,17 @@ class MainActivity : AppCompatActivity() {
         var sig = b64uDecode(parts[1]); if (sig.length !== 64) return { ok: false, reason: 'bad_sig_length' };
         var msg = new TextEncoder().encode(parts[0]);
 
-        var valid = null;
+        var valid = false;
+        // WebCrypto Ed25519 is not reliably implemented on Android WebView.
+        // Trust a true result, but never trust a false — fall through to pure-JS.
         if (crypto.subtle && crypto.subtle.importKey) {
             try {
                 var cryptoKey = await crypto.subtle.importKey('raw', rawPub, { name: 'Ed25519' }, false, ['verify']);
-                valid = await crypto.subtle.verify('Ed25519', cryptoKey, sig, msg);
-            } catch (e) { valid = null; }
+                var wc = await crypto.subtle.verify('Ed25519', cryptoKey, sig, msg);
+                if (wc === true) valid = true;
+            } catch (e) { /* fall through */ }
         }
-        if (valid === null) {
+        if (!valid) {
             try { valid = await verifyEd25519Pure(rawPub, sig, msg); } catch (e) { valid = false; }
         }
         if (!valid) return { ok: false, reason: 'bad_signature' };
