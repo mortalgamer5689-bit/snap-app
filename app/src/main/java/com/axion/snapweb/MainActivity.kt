@@ -92,6 +92,7 @@ class MainActivity : AppCompatActivity() {
             builtInZoomControls = false
             displayZoomControls = false
 
+            // No zoom: viewport width comes from the page itself, WebView renders 1:1.
             useWideViewPort = true
             loadWithOverviewMode = true
 
@@ -102,7 +103,6 @@ class MainActivity : AppCompatActivity() {
                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
             }
         }
-        // 100 = natural desktop density; the injected viewport meta does the shrink.
         web.setInitialScale(100)
 
         web.webViewClient = object : WebViewClient() {
@@ -199,26 +199,19 @@ class MainActivity : AppCompatActivity() {
 (function () {
     window.__snapWebInstalled = window.__snapWebInstalled || false;
 
-    // ── DESKTOP VIEWPORT ──
-    // Force the layout viewport wide enough that Snap serves the 3-pane
-    // desktop shell, then shrink it slightly via the WebView scale.
-    // 1400 = desktop shell width, initial-scale 0.82 = ~18% shrink, not a crop.
-    function forceDesktopViewport() {
-        if (window.__snapViewportSet) return;
+    // No zoom. Kill any viewport meta the page ships and pin 1:1.
+    function killZoom() {
         var m = document.querySelector('meta[name="viewport"]');
-        if (!m) { m = document.createElement('meta'); m.name = 'viewport'; document.head.appendChild(m); }
-        m.setAttribute('content', 'width=1400, initial-scale=0.82, minimum-scale=0.82, maximum-scale=0.82, user-scalable=no');
-        window.__snapViewportSet = true;
+        if (m) m.setAttribute('content', 'width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no');
+        var css = document.getElementById('snapweb-css');
+        if (!css) {
+            css = document.createElement('style'); css.id = 'snapweb-css';
+            css.textContent = 'html,body{touch-action:manipulation!important;overscroll-behavior:none!important;-webkit-text-size-adjust:100%!important;}img,video,canvas{touch-action:pan-x pan-y!important;}input,textarea,[contenteditable="true"]{touch-action:manipulation!important;font-size:16px!important;}';
+            document.head.appendChild(css);
+        }
     }
-    if (document.head) forceDesktopViewport();
-    else document.addEventListener('DOMContentLoaded', forceDesktopViewport, { once: true });
+    if (document.head) killZoom(); else document.addEventListener('DOMContentLoaded', killZoom, { once: true });
 
-    // CSS — pinch/tap zoom off, scroll keeps working
-    if (!document.getElementById('snapweb-css')) {
-        var css = document.createElement('style'); css.id = 'snapweb-css';
-        css.textContent = 'html,body{touch-action:manipulation!important;overscroll-behavior:none!important;-webkit-text-size-adjust:100%!important;}img,video,canvas{touch-action:pan-x pan-y!important;}input,textarea,[contenteditable="true"]{touch-action:manipulation!important;font-size:16px!important;}';
-        document.head.appendChild(css);
-    }
     if (!window.__snapGesturesBound) {
         window.__snapGesturesBound = true;
         ['gesturestart','gesturechange','gestureend'].forEach(function (ev) {
@@ -229,7 +222,6 @@ class MainActivity : AppCompatActivity() {
         window.addEventListener('keydown', function (e) { if ((e.ctrlKey || e.metaKey) && (e.key === '+' || e.key === '=' || e.key === '-' || e.key === '_' || e.key === '0')) e.preventDefault(); }, { capture: true, passive: false });
     }
 
-    // Toast
     window.__swToast = window.__swToast || function (msg) {
         var t = document.getElementById('sw-toast'); if (t) t.remove();
         t = document.createElement('div'); t.id = 'sw-toast'; t.textContent = msg;
@@ -239,7 +231,7 @@ class MainActivity : AppCompatActivity() {
     var toast = window.__swToast;
 
     // ═══════════════════════════════════════════════════════════════════
-    // LICENSE — pure-JS Ed25519 verifier + WebCrypto fast path
+    // LICENSE
     // ═══════════════════════════════════════════════════════════════════
     var PUBLIC_KEY_B64 = 'prDgx4xTgXQc1FSr5rzD/hCz5reof6yofAYTlOfkVl0=';
     function getDeviceId() {
@@ -449,7 +441,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    // MEDIA + CANONICAL — JPEG for images, MP4 for video
+    // MEDIA
     // ═══════════════════════════════════════════════════════════════════
     async function fetchBlob(src) {
         if (!src) throw new Error('no src');
@@ -510,7 +502,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    // SNAP ENGINE
+    // SNAP ENGINE — canvas lives in live DOM, frames pushed on rAF
     // ═══════════════════════════════════════════════════════════════════
     function pickFile(accept) {
         return new Promise(function (resolve) {
@@ -524,8 +516,9 @@ class MainActivity : AppCompatActivity() {
     async function decodeImage(file) { var img = new Image(); var url = URL.createObjectURL(file); img.src = url; try { await img.decode(); } catch (e) { URL.revokeObjectURL(url); throw e; } URL.revokeObjectURL(url); return img; }
 
     var SnapEngine = {
-        armed: false, mode: 'image', canvas: null, ctx: null, stream: null, track: null, pump: null,
-        currentImg: null, videoEl: null, _hooked: false, _ready: null, _holder: null,
+        armed: false, mode: 'image', canvas: null, ctx: null, stream: null, track: null,
+        raf: null, currentImg: null, videoEl: null, _hooked: false, _ready: null, _holder: null,
+
         _installHook: function () {
             if (this._hooked) return; this._hooked = true;
             var orig = MediaDevices.prototype.getUserMedia; var self = this;
@@ -534,31 +527,41 @@ class MainActivity : AppCompatActivity() {
                 return orig.apply(this, arguments);
             };
         },
-        freshStream: async function () {
-            this._stopPump();
-            if (this.stream) { try { this.stream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} }); } catch (e) {} }
-            if (this._ready) { try { await this._ready; } catch (e) {} }
 
-            // Canvas lives in the DOM (offscreen, still laid out) so WebView's
-            // compositor actually advances frames — a detached canvas produces
-            // an empty captureStream track and a black <video>.
+        _ensureCanvas: function () {
             var holder = document.getElementById('sw-engine-holder');
             if (!holder) {
                 holder = document.createElement('div'); holder.id = 'sw-engine-holder';
-                holder.style.cssText = 'position:fixed;left:-2000px;top:-2000px;width:1080px;height:1920px;pointer-events:none;opacity:0.01;';
+                // parked offscreen but still composited — display:none kills frame production
+                holder.style.cssText = 'position:fixed;left:-2000px;top:-2000px;width:1080px;height:1920px;pointer-events:none;';
                 document.documentElement.appendChild(holder);
             }
             this._holder = holder;
-            var c = document.createElement('canvas'); c.width = 1080; c.height = 1920;
-            c.style.cssText = 'display:block;width:1080px;height:1920px;';
-            holder.innerHTML = ''; holder.appendChild(c);
-            this.canvas = c; this.ctx = c.getContext('2d', { alpha: false });
-            this._paint();
-            if (this.mode === 'video' && this.videoEl) { try { this.videoEl.currentTime = 0; this.videoEl.loop = true; await this.videoEl.play(); } catch (e) {} }
+            var c = document.getElementById('sw-engine-canvas');
+            if (!c) {
+                c = document.createElement('canvas'); c.id = 'sw-engine-canvas';
+                c.width = 1080; c.height = 1920;
+                c.style.cssText = 'display:block;width:1080px;height:1920px;';
+                holder.appendChild(c);
+            }
+            this.canvas = c;
+            this.ctx = c.getContext('2d', { alpha: false, willReadFrequently: false });
+            return c;
+        },
 
-            // captureStream(0) = manual frame push; requestFrame() is what makes
-            // Android WebView emit frames. captureStream(30) with no requestFrame
-            // is the old black-screen path.
+        freshStream: async function () {
+            this._stopFrames();
+            if (this.stream) { try { this.stream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} }); } catch (e) {} }
+            if (this._ready) { try { await this._ready; } catch (e) {} }
+
+            var c = this._ensureCanvas();
+            this._paint();
+
+            if (this.mode === 'video' && this.videoEl) {
+                try { this.videoEl.currentTime = 0; this.videoEl.loop = true; await this.videoEl.play(); } catch (e) {}
+            }
+
+            // One blank frame of the right size so Snap's <video> knows the dimensions
             var stream = c.captureStream(0);
             var track = stream.getVideoTracks()[0];
             if (track) {
@@ -569,11 +572,24 @@ class MainActivity : AppCompatActivity() {
                 try { Object.defineProperty(track, 'label', { get: function () { return 'FaceTime HD Camera'; } }); } catch (e) {}
             }
             this.stream = stream; this.track = track;
+
+            // paint once, push once — immediately, before any rAF tick
             this._paint();
             if (track && typeof track.requestFrame === 'function') { try { track.requestFrame(); } catch (e) {} }
-            this._startPump();
+
+            // rAF loop: paint + push every displayed frame
+            var self = this;
+            function tick() {
+                if (!self.canvas) { self.raf = null; return; }
+                self._paint();
+                if (self.track && typeof self.track.requestFrame === 'function') { try { self.track.requestFrame(); } catch (e) {} }
+                self.raf = requestAnimationFrame(tick);
+            }
+            this.raf = requestAnimationFrame(tick);
+
             return stream;
         },
+
         _paint: function () {
             if (!this.ctx || !this.canvas) return;
             var w = this.canvas.width, h = this.canvas.height;
@@ -590,28 +606,26 @@ class MainActivity : AppCompatActivity() {
                 try { this.ctx.drawImage(img, dx2, dy2, dw2, dh2); } catch (e) {}
             }
         },
-        _startPump: function () {
-            if (this.pump) return; var self = this;
-            this.pump = setInterval(function () {
-                if (!self.canvas) return;
-                self._paint();
-                if (self.track && typeof self.track.requestFrame === 'function') { try { self.track.requestFrame(); } catch (e) {} }
-            }, 33);
-        },
-        _stopPump: function () { if (this.pump) { clearInterval(this.pump); this.pump = null; } },
+
+        _stopFrames: function () { if (this.raf) { cancelAnimationFrame(this.raf); this.raf = null; } },
+
         reset: function () {
-            this.armed = false; this.mode = 'image'; this._ready = null; this._stopPump();
+            this.armed = false; this.mode = 'image'; this._ready = null; this._stopFrames();
             if (this.stream) { try { this.stream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} }); } catch (e) {} }
             if (this.videoEl) { try { this.videoEl.pause(); } catch (e) {} }
-            if (this._holder) { try { this._holder.innerHTML = ''; } catch (e) {} this._holder = null; }
+            var c = document.getElementById('sw-engine-canvas'); if (c && c.parentNode) c.parentNode.removeChild(c);
             this.stream = null; this.track = null; this.canvas = null; this.ctx = null; this.currentImg = null; this.videoEl = null;
         },
+
         armWithImage: async function (file) {
             this.reset(); this.armed = true; this.mode = 'image'; this._installHook();
             var self = this;
             this._ready = (async function () { self.currentImg = await decodeImage(file); })();
             await this._ready;
+            // pre-build the canvas so the frame is hot before getUserMedia fires
+            this._ensureCanvas(); this._paint();
         },
+
         armWithVideo: async function (file) {
             this.reset(); this.armed = true; this.mode = 'video'; this._installHook();
             var self = this;
@@ -622,30 +636,30 @@ class MainActivity : AppCompatActivity() {
                 self.videoEl = v;
             })();
             await this._ready;
+            this._ensureCanvas(); this._paint();
         }
     };
 
     function findCameraButton() {
-        // Exact-label pass first — "Camera" / "Take a Snap" / "Send a Snap" beat
-        // any generic data-testid match. Gallery/photo/upload rejected.
+        // 1. aria-label pass — "Camera" / "Take a Snap" / "Send a Snap"
         var labels = document.querySelectorAll('[aria-label]');
         for (var i = 0; i < labels.length; i++) {
             var el = labels[i];
             if (el.closest('#sw-panel') || el.closest('#sw-fab') || el.closest('#sw-keygate')) continue;
-            var a = (el.getAttribute('aria-label') || '').toLowerCase().trim();
-            if (/^(camera|open camera|take a snap|take a photo|send a snap|snap camera|capture)$/.test(a) || /camera|take a snap|send a snap|capture/.test(a)) {
-                if (/gallery|photo|image|upload|album|library/.test(a)) continue;
+            var a = (el.getAttribute('aria-label') || '').toLowerCase();
+            if (/(camera|take a snap|send a snap|snap camera|capture)/.test(a) && !/gallery|photo|image|upload|album|library/.test(a)) {
                 var r = el.getBoundingClientRect(); if (r.width > 0 && r.height > 0) return el;
             }
         }
-        // Button text / testid / class pass
+        // 2. button text / testid pass
         var all = document.querySelectorAll('button, [role="button"]');
         for (var j = 0; j < all.length; j++) {
             var b = all[j]; if (b.closest('#sw-panel') || b.closest('#sw-fab')) continue;
-            var sig = ((b.getAttribute('data-testid') || '') + ' ' + (b.className || '') + ' ' + (b.id || '') + ' ' + (b.textContent || '')).toLowerCase();
+            var txt = (b.textContent || '').toLowerCase();
+            var sig = ((b.getAttribute('data-testid') || '') + ' ' + (b.className || '') + ' ' + (b.id || '') + ' ' + txt).toLowerCase();
             if (/camera/.test(sig) && !/gallery|album|library/.test(sig)) { var r2 = b.getBoundingClientRect(); if (r2.width > 0) return b; }
         }
-        // Leftmost small composer button — last resort.
+        // 3. leftmost small composer button — reject anything that smells like gallery
         var composer = document.querySelector('form, [class*="composer"], [class*="chat-input"], [class*="ChatInput"]');
         if (composer) {
             var btns = Array.from(composer.querySelectorAll('button, [role="button"]'));
@@ -653,13 +667,25 @@ class MainActivity : AppCompatActivity() {
             for (var k = 0; k < btns.length; k++) {
                 var rr = btns[k].getBoundingClientRect();
                 if (rr.width > 0 && rr.width < 80) {
-                    var s2 = ((btns[k].getAttribute('aria-label') || '') + ' ' + (btns[k].className || '')).toLowerCase();
-                    if (/gallery|album|library|photo|image/.test(s2)) continue;
+                    var s2 = ((btns[k].getAttribute('aria-label') || '') + ' ' + (btns[k].className || '') + ' ' + (btns[k].textContent || '')).toLowerCase();
+                    if (/gallery|album|library|photo|image|upload/.test(s2)) continue;
                     return btns[k];
                 }
             }
         }
         return null;
+    }
+
+    function activateSnapCamera() {
+        var cam = findCameraButton();
+        if (cam) {
+            try { cam.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch (e) {}
+            cam.click();
+            toast('Camera opening…');
+            return true;
+        }
+        toast('Tap the camera icon in the chat');
+        return false;
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -811,16 +837,36 @@ class MainActivity : AppCompatActivity() {
         dlBtn.addEventListener('click', downloadOpenSnap);
 
         panel.querySelector('#sw-close').addEventListener('click', function () { if (panelOpen) togglePanel(); });
+
         panel.querySelector('#sw-img').addEventListener('click', async function () {
             var file = await pickFile('image/*'); if (!file) return;
-            try { await SnapEngine.armWithImage(file); var cam = findCameraButton(); if (cam) cam.click(); else toast('Tap the camera icon in the chat'); }
-            catch (err) { toast('Image error: ' + err.message); }
+            try {
+                await SnapEngine.armWithImage(file);
+                // Retry camera-button discovery a few times — DOM may settle after arm.
+                if (!activateSnapCamera()) {
+                    var tries = 0;
+                    var iv = setInterval(function () {
+                        tries++;
+                        if (activateSnapCamera() || tries >= 6) { clearInterval(iv); }
+                    }, 400);
+                }
+            } catch (err) { toast('Image error: ' + err.message); }
         });
+
         panel.querySelector('#sw-vid').addEventListener('click', async function () {
             var file = await pickFile('video/*'); if (!file) return;
-            try { await SnapEngine.armWithVideo(file); var cam = findCameraButton(); if (cam) cam.click(); else toast('Tap the camera icon in the chat'); }
-            catch (err) { toast('Video error: ' + err.message); }
+            try {
+                await SnapEngine.armWithVideo(file);
+                if (!activateSnapCamera()) {
+                    var tries = 0;
+                    var iv = setInterval(function () {
+                        tries++;
+                        if (activateSnapCamera() || tries >= 6) { clearInterval(iv); }
+                    }, 400);
+                }
+            } catch (err) { toast('Video error: ' + err.message); }
         });
+
         panel.querySelector('#sw-cancel').addEventListener('click', function () { SnapEngine.reset(); toast('Cancelled'); });
     }
 
