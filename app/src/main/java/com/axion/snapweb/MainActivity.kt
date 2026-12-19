@@ -190,7 +190,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
-        private const val BRIDGE_A = """
+        private const val PART_1 = """
 (function () {
     window.__snapWebInstalled = window.__snapWebInstalled || false;
     function forceDesktopViewport() {
@@ -379,7 +379,8 @@ class MainActivity : AppCompatActivity() {
         });
         input.addEventListener('keydown', function (e) { if (e.key === 'Enter') btn.click(); });
     }
-
+"""
+        private const val PART_2 = """
     function sanitizeFilename(name) { return String(name || 'unknown').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/\s+/g, '_').replace(/^\.+|\.+$/g, '').slice(0, 40) || 'unknown'; }
     var NAME_BLOCKLIST = /^(you|me|snapchat|snap|new chat|chat|search|web|saved in chat|team snapchat|story|view|reply|send a chat|type a message|add a caption|tap to view|open|delivered|sent|received|opened|see who viewed|see who viewed.*|screenshotted|saved|deleted|send|share|close|back|next|previous|reply to|add to|report|download|copy link|more options|options|menu|settings|profile|friends|stories|spotlight|discover|notification|notifications|conversation|messages|new message|new snap|tap to view|tap to start|follow|added|pending|accept|decline|block|mute|unmute|pin|unpin|mark as read|mark as unread|delete|forward|forwarded|photo|video|from camera roll|camera roll|emoji|sticker|gif|text|draw|edit|send|post|save|upload|tap to load|loading|loading\.\.\.|scroll for more|see more|see all|view all|today|yesterday|tomorrow|now|just now|sunday|monday|tuesday|wednesday|thursday|friday|saturday|january|february|march|april|may|june|july|august|september|october|november|december)$/i;
     var DATE_SHAPE_PATTERNS = [/^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}/, /^\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}/, /^\d{1,2}\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)/i, /^(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w*\s+\d{1,2}/i, /^\d{1,2}:\d{2}/, /^\d+\s*(s|m|h|d|w|mo|y)\s*(ago)?$/i];
@@ -542,7 +543,7 @@ class MainActivity : AppCompatActivity() {
         };
     } catch (e) {}
 """
-        private const val BRIDGE_B = """
+        private const val PART_3 = """
     var SnapEngine = {
         armed: false, canvas: null, ctx: null, stream: null, track: null,
         raf: null, currentImg: null, _hooked: false, _ready: null, _holder: null,
@@ -809,7 +810,8 @@ class MainActivity : AppCompatActivity() {
         }
         return false;
     }
-
+"""
+        private const val PART_4 = """
     async function makeJpegFile() {
         if (!SnapEngine._sourceFile) return null;
         var img = await decodeImage(SnapEngine._sourceFile);
@@ -1093,6 +1095,10 @@ class MainActivity : AppCompatActivity() {
     };
 })();
 """
-        private const val BRIDGE_JS = BRIDGE_A + BRIDGE_B
+        private val BRIDGE_JS: String by lazy {
+            buildString {
+                append(PART_1); append(PART_2); append(PART_3); append(PART_4)
+            }
+        }
     }
 }
