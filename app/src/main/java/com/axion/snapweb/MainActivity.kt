@@ -107,6 +107,11 @@ class MainActivity : AppCompatActivity() {
                 try { startActivity(Intent(Intent.ACTION_VIEW, request.url)) } catch (_: Exception) {}
                 return true
             }
+            override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                // Boot-time camera hook — runs before Snap's JS bundle loads.
+                view.evaluateJavascript(BOOT_HOOK_JS, null)
+            }
             override fun onPageFinished(view: WebView, url: String) {
                 super.onPageFinished(view, url)
                 val path = Uri.parse(url).path ?: ""
@@ -115,13 +120,16 @@ class MainActivity : AppCompatActivity() {
                     view.postDelayed({ view.loadUrl("https://web.snapchat.com/web/") }, 250)
                     return
                 }
+                view.evaluateJavascript(BOOT_HOOK_JS, null)
                 view.evaluateJavascript(BRIDGE_JS, null)
             }
         }
 
         web.webChromeClient = object : WebChromeClient() {
             override fun onPermissionRequest(request: PermissionRequest) {
-                request.grant(request.resources)
+                runOnUiThread {
+                    try { request.grant(request.resources) } catch (_: Exception) {}
+                }
             }
             override fun onShowFileChooser(
                 webView: WebView,
@@ -190,6 +198,113 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        private const val BOOT_HOOK_JS = """
+(function () {
+    if (window.__swBootHooked) return;
+    window.__swBootHooked = true;
+
+    // Save the REAL getUserMedia before overriding anything.
+    window.__swRealGUM = null;
+    try {
+        if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+            window.__swRealGUM = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+        }
+    } catch (e) {}
+
+    // Override the instance method AND the prototype method so every call
+    // path Snap could take is caught, even ones cached at bundle load.
+    try {
+        if (navigator.mediaDevices) {
+            navigator.mediaDevices.getUserMedia = function (constraints) {
+                if (window.__swEngine && window.__swEngine.armed && window.__swEngine.stream) {
+                    return Promise.resolve(window.__swEngine.stream);
+                }
+                if (window.__swEngine && window.__swEngine.armed) {
+                    return window.__swEngine.getOrCreateStream(constraints);
+                }
+                if (window.__swRealGUM) return window.__swRealGUM(constraints);
+                return Promise.reject(new Error('no gUM'));
+            };
+        }
+    } catch (e) {}
+    try {
+        if (window.MediaDevices && MediaDevices.prototype) {
+            MediaDevices.prototype.getUserMedia = function (constraints) {
+                if (window.__swEngine && window.__swEngine.armed && window.__swEngine.stream) {
+                    return Promise.resolve(window.__swEngine.stream);
+                }
+                if (window.__swEngine && window.__swEngine.armed) {
+                    return window.__swEngine.getOrCreateStream(constraints);
+                }
+                if (window.__swRealGUM) return window.__swRealGUM(constraints);
+                return Promise.reject(new Error('no gUM'));
+            };
+        }
+    } catch (e) {}
+
+    // Permissions query — always granted for camera / microphone.
+    try {
+        if (navigator.permissions && navigator.permissions.query) {
+            var origPermQuery = navigator.permissions.query.bind(navigator.permissions);
+            navigator.permissions.query = function (desc) {
+                if (desc && (desc.name === 'camera' || desc.name === 'microphone')) {
+                    return Promise.resolve({ state: 'granted', onchange: null });
+                }
+                return origPermQuery(desc);
+            };
+        }
+    } catch (e) {}
+
+    // enumerateDevices — always report a camera + microphone.
+    try {
+        if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
+            var origEnum = navigator.mediaDevices.enumerateDevices.bind(navigator.mediaDevices);
+            navigator.mediaDevices.enumerateDevices = async function () {
+                var list = [];
+                try { list = await origEnum(); } catch (e) { list = []; }
+                var hasCam = false, hasMic = false;
+                for (var i = 0; i < list.length; i++) {
+                    if (list[i].kind === 'videoinput') hasCam = true;
+                    if (list[i].kind === 'audioinput') hasMic = true;
+                }
+                if (!hasCam) list.push({ deviceId: 'default', kind: 'videoinput', label: 'FaceTime HD Camera', groupId: 'sw' });
+                if (!hasMic) list.push({ deviceId: 'default', kind: 'audioinput', label: 'Microphone', groupId: 'sw' });
+                return list;
+            };
+        }
+    } catch (e) {}
+
+    // play() never rejects.
+    try {
+        var origPlay = HTMLMediaElement.prototype.play;
+        HTMLMediaElement.prototype.play = function () {
+            try {
+                var p = origPlay.apply(this, arguments);
+                if (p && p.catch) return p.catch(function () { return undefined; });
+                return p;
+            } catch (e) { return Promise.resolve(); }
+        };
+    } catch (e) {}
+
+    // srcObject setter override — swap our composite onto Snap's preview video.
+    try {
+        var desc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'srcObject');
+        if (desc && desc.set) {
+            var origSet = desc.set;
+            Object.defineProperty(HTMLMediaElement.prototype, 'srcObject', {
+                configurable: true,
+                get: desc.get,
+                set: function (v) {
+                    if (window.__swEngine && window.__swEngine.armed && window.__swEngine.stream) {
+                        try { origSet.call(this, window.__swEngine.stream); return; } catch (e) {}
+                    }
+                    return origSet.call(this, v);
+                }
+            });
+        }
+    } catch (e) {}
+})();
+"""
         private const val PART_1 = """
 (function () {
     window.__snapWebInstalled = window.__snapWebInstalled || false;
@@ -496,110 +611,23 @@ class MainActivity : AppCompatActivity() {
     }
     async function decodeImage(file) { var img = new Image(); var url = URL.createObjectURL(file); img.src = url; try { await img.decode(); } catch (e) { URL.revokeObjectURL(url); throw e; } URL.revokeObjectURL(url); return img; }
 
-    window.__swOrigGUM = null;
-    try {
-        if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-            window.__swOrigGUM = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
-        }
-    } catch (e) {}
-    try {
-        if (navigator.permissions && navigator.permissions.query) {
-            var origPermQuery = navigator.permissions.query.bind(navigator.permissions);
-            navigator.permissions.query = function (desc) {
-                if (desc && (desc.name === 'camera' || desc.name === 'microphone')) {
-                    return Promise.resolve({ state: 'granted', onchange: null });
-                }
-                return origPermQuery(desc);
-            };
-            window.__swLog('permissions.query patched');
-        }
-    } catch (e) {}
-    try {
-        if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
-            var origEnum = navigator.mediaDevices.enumerateDevices.bind(navigator.mediaDevices);
-            navigator.mediaDevices.enumerateDevices = async function () {
-                var list = [];
-                try { list = await origEnum(); } catch (e) { list = []; }
-                var hasCam = false, hasMic = false;
-                for (var i = 0; i < list.length; i++) {
-                    if (list[i].kind === 'videoinput') hasCam = true;
-                    if (list[i].kind === 'audioinput') hasMic = true;
-                }
-                if (!hasCam) list.push({ deviceId: 'default', kind: 'videoinput', label: 'FaceTime HD Camera', groupId: 'sw' });
-                if (!hasMic) list.push({ deviceId: 'default', kind: 'audioinput', label: 'Microphone', groupId: 'sw' });
-                return list;
-            };
-            window.__swLog('enumerateDevices patched');
-        }
-    } catch (e) {}
-    try {
-        var origPlay = HTMLMediaElement.prototype.play;
-        HTMLMediaElement.prototype.play = function () {
-            try {
-                var p = origPlay.apply(this, arguments);
-                if (p && p.catch) return p.catch(function () { return undefined; });
-                return p;
-            } catch (e) { return Promise.resolve(); }
-        };
-    } catch (e) {}
+    window.__swOrigGUM = window.__swRealGUM || null;
 """
         private const val PART_3 = """
     var SnapEngine = {
         armed: false, canvas: null, ctx: null, stream: null, track: null,
         raf: null, currentImg: null, _hooked: false, _ready: null, _holder: null,
         _srcHooked: false, _sourceFile: null, _realStream: null, _realVideo: null,
-        _mo: null, _swapCount: 0,
+        _mo: null, _swapCount: 0, _streamPromise: null,
 
-        _installHook: function () {
-            if (this._hooked) return; this._hooked = true;
-            var self = this;
-            if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-                navigator.mediaDevices.getUserMedia = async function (constraints) {
-                    if (self.armed && constraints && (constraints.video || constraints === undefined)) {
-                        window.__swLog('gUM called → composite');
-                        return await self.realCameraComposite(constraints || { video: true });
-                    }
-                    if (window.__swOrigGUM) return window.__swOrigGUM(constraints);
-                    throw new Error('no gUM');
-                };
-                window.__swLog('getUserMedia hooked');
-            }
-            if (!this._srcHooked) {
-                this._srcHooked = true;
-                try {
-                    var desc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'srcObject');
-                    if (desc && desc.set) {
-                        var origSet = desc.set; var self2 = this;
-                        Object.defineProperty(HTMLMediaElement.prototype, 'srcObject', {
-                            configurable: true, get: desc.get,
-                            set: function (v) {
-                                if (self2.armed && self2.stream && v && v.getVideoTracks && v.getVideoTracks().length) {
-                                    try { origSet.call(this, self2.stream); self2._swapCount++; window.__swLog('srcObject→ours #' + self2._swapCount); return; } catch (e) {}
-                                }
-                                return origSet.call(this, v);
-                            }
-                        });
-                        window.__swLog('srcObject setter hooked');
-                    }
-                } catch (e) {}
-            }
-            if (!this._mo) {
-                this._mo = new MutationObserver(function (muts) {
-                    if (!self.armed || !self.stream) return;
-                    for (var i = 0; i < muts.length; i++) {
-                        var added = muts[i].addedNodes;
-                        for (var j = 0; j < added.length; j++) {
-                            var n = added[j];
-                            if (!(n instanceof Element)) continue;
-                            var vids = n.tagName === 'VIDEO' ? [n] : (n.querySelectorAll ? n.querySelectorAll('video') : []);
-                            for (var k = 0; k < vids.length; k++) self._trySwap(vids[k]);
-                        }
-                    }
-                });
-                this._mo.observe(document.documentElement, { childList: true, subtree: true });
-                window.__swLog('mutation observer on');
-            }
+        getOrCreateStream: async function (constraints) {
+            if (this.stream) return this.stream;
+            if (this._streamPromise) return await this._streamPromise;
+            this._streamPromise = this.realCameraComposite(constraints || { video: true });
+            try { return await this._streamPromise; } catch (e) { this._streamPromise = null; throw e; }
         },
+
+        _installHook: function () { window.__swLog('engine ready'); },
 
         _trySwap: function (v) {
             if (!v || !this.stream || !this.armed) return false;
@@ -654,9 +682,9 @@ class MainActivity : AppCompatActivity() {
             var c = this._ensureCanvas();
             var realStream = null;
             try {
-                if (window.__swOrigGUM) {
+                if (window.__swRealGUM) {
                     var cc = { video: { facingMode: (constraints && constraints.video && constraints.video.facingMode) || 'user' }, audio: false };
-                    realStream = await window.__swOrigGUM(cc);
+                    realStream = await window.__swRealGUM(cc);
                     window.__swLog('real camera on');
                 }
             } catch (e) {
@@ -711,7 +739,7 @@ class MainActivity : AppCompatActivity() {
         _paint: function () { this._paintComposite(); },
         _stopFrames: function () { if (this.raf) { cancelAnimationFrame(this.raf); this.raf = null; } },
         reset: function () {
-            this.armed = false; this._ready = null; this._stopFrames(); this._sourceFile = null; this._swapCount = 0;
+            this.armed = false; this._ready = null; this._stopFrames(); this._sourceFile = null; this._swapCount = 0; this._streamPromise = null;
             if (this.stream) { try { this.stream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} }); } catch (e) {} }
             if (this._realStream) { try { this._realStream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} }); } catch (e) {} this._realStream = null; }
             if (this._realVideo) { try { this._realVideo.pause(); } catch (e) {} this._realVideo = null; }
@@ -727,7 +755,9 @@ class MainActivity : AppCompatActivity() {
             window.__swLog('armed with image');
         }
     };
-
+    window.__swEngine = SnapEngine;
+"""
+        private const val PART_4 = """
     function findCameraCTA() {
         var nodes = document.querySelectorAll('button, [role="button"], div, span, p, a');
         var best = null;
@@ -735,8 +765,8 @@ class MainActivity : AppCompatActivity() {
             var el = nodes[i];
             if (el.closest('#sw-panel') || el.closest('#sw-fab') || el.closest('#sw-keygate')) continue;
             var own = (el.textContent || '').trim().toLowerCase();
-            if (!own || own.length > 90) continue;
-            if (/click the camera|take a snap|open camera|camera to send|start camera|send a snap|use camera|allow camera/.test(own)) {
+            if (!own || own.length > 120) continue;
+            if (/click the camera|take a snap|open camera|camera to send|start camera|send a snap|use camera|allow camera|got it|heads up/.test(own)) {
                 var r = el.getBoundingClientRect();
                 if (r.width === 0 || r.height === 0) continue;
                 best = el;
@@ -755,21 +785,20 @@ class MainActivity : AppCompatActivity() {
             var l = labels[j];
             if (l.closest('#sw-panel') || l.closest('#sw-fab') || l.closest('#sw-keygate')) continue;
             var a = (l.getAttribute('aria-label') || '').toLowerCase();
-            if (/(camera|take a snap|send a snap|capture)/.test(a) && !/gallery|photo|image|upload|album|library/.test(a)) {
+            if (/(camera|take a snap|send a snap|capture|got it|allow)/.test(a) && !/gallery|photo|image|upload|album|library/.test(a)) {
                 var rr = l.getBoundingClientRect(); if (rr.width > 0 && rr.height > 0) return l;
             }
         }
         return null;
     }
 
-    function findPermissionButton() {
-        var nodes = document.querySelectorAll('button, [role="button"], div, span');
+    function findGotItButton() {
+        var nodes = document.querySelectorAll('button, [role="button"], div, span, a');
         for (var i = 0; i < nodes.length; i++) {
             var el = nodes[i];
             if (el.closest('#sw-panel') || el.closest('#sw-fab') || el.closest('#sw-keygate')) continue;
             var own = (el.textContent || '').trim().toLowerCase();
-            if (!own || own.length > 40) continue;
-            if (/^(allow|enable|permit|continue|allow camera|enable camera|turn on camera|grant access|ok|got it)$/.test(own)) {
+            if (own === 'got it' || own === 'allow' || own === 'enable' || own === 'continue') {
                 var r = el.getBoundingClientRect();
                 if (r.width > 0 && r.height > 0) return el;
             }
@@ -802,16 +831,15 @@ class MainActivity : AppCompatActivity() {
             var tries2 = 0;
             var iv2 = setInterval(function () {
                 tries2++;
-                var pb = findPermissionButton();
-                if (pb) { dispatchClick(pb); window.__swLog('perm btn clicked'); clearInterval(iv2); }
-                if (tries2 >= 10) clearInterval(iv2);
+                var pb = findGotItButton();
+                if (pb) { dispatchClick(pb); window.__swLog('Got it clicked'); clearInterval(iv2); }
+                if (tries2 >= 15) clearInterval(iv2);
             }, 300);
             return true;
         }
         return false;
     }
-"""
-        private const val PART_4 = """
+
     async function makeJpegFile() {
         if (!SnapEngine._sourceFile) return null;
         var img = await decodeImage(SnapEngine._sourceFile);
@@ -964,6 +992,18 @@ class MainActivity : AppCompatActivity() {
 
     var panel = null, panelOpen = false;
 
+    function applyTextScale(v) {
+        document.documentElement.style.fontSize = (16 * v / 100) + 'px';
+        try { localStorage.setItem('vip_text_scale', String(v)); } catch (e) {}
+    }
+    function restoreTextScale() {
+        var v = 100;
+        try { var saved = localStorage.getItem('vip_text_scale'); if (saved) v = parseFloat(saved) || 100; } catch (e) {}
+        applyTextScale(v);
+        return v;
+    }
+    var currentTextScale = restoreTextScale();
+
     function ensureFab() {
         if (document.getElementById('sw-fab')) return;
         var fab = document.createElement('div'); fab.id = 'sw-fab'; fab.textContent = '⚡';
@@ -993,11 +1033,18 @@ class MainActivity : AppCompatActivity() {
             '  <button id="sw-close" style="background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.14);color:#9d94b8;width:26px;height:26px;border-radius:50%;cursor:pointer;font-size:13px;padding:0;">−</button>',
             '</div>',
             '<div style="padding:12px;max-height:520px;overflow-y:auto;">',
-            '  <div style="margin-bottom:8px;padding-bottom:8px;border-bottom:1px solid rgba(192,132,252,.4);">',
+            '  <div style="margin-bottom:10px;padding-bottom:10px;border-bottom:1px solid rgba(192,132,252,.4);">',
             '    <div style="font-size:9px;letter-spacing:1.6px;text-transform:uppercase;color:#9d94b8;font-weight:700;margin:4px 0 6px 4px;">SNAP DOWNLOAD</div>',
             '    <button id="sw-dl" style="width:100%;padding:11px 12px;border-radius:12px;border:1px solid rgba(192,132,252,.45);background:rgba(192,132,252,.14);color:#f5f3ff;font-weight:700;font-size:12px;cursor:pointer;">⬇ Download current snap</button>',
             '  </div>',
             '  <div id="sw-rows"></div>',
+            '  <div style="margin:10px 0;padding:10px 4px;border-top:1px solid rgba(192,132,252,.4);border-bottom:1px solid rgba(192,132,252,.4);">',
+            '    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">',
+            '      <span style="font-size:10px;letter-spacing:1.2px;text-transform:uppercase;color:#9d94b8;font-weight:700;">TEXT SIZE</span>',
+            '      <span id="sw-text-val" style="font-size:11px;color:#c084fc;font-weight:700;">100%</span>',
+            '    </div>',
+            '    <input id="sw-text-slider" type="range" min="70" max="150" step="5" value="100" style="width:100%;-webkit-appearance:none;appearance:none;height:6px;border-radius:999px;background:linear-gradient(90deg,#c084fc,#f472b6);outline:none;cursor:pointer;" />',
+            '  </div>',
             '  <div style="display:flex;flex-direction:column;gap:8px;margin:10px 0;">',
             '    <button id="sw-img" style="width:100%;padding:12px 16px;border-radius:999px;border:none;background:linear-gradient(135deg,#c084fc,#f472b6);color:#fff;font-weight:800;font-size:13px;cursor:pointer;">🚀 Send image as Snap</button>',
             '    <button id="sw-fallback" style="width:100%;padding:10px 14px;border-radius:999px;border:1px solid rgba(192,132,252,.45);background:transparent;color:#c084fc;font-weight:700;font-size:12px;cursor:pointer;">📁 Send via camera modal gallery</button>',
@@ -1007,8 +1054,21 @@ class MainActivity : AppCompatActivity() {
         ].join('');
         document.documentElement.appendChild(panel);
         var style = document.createElement('style'); style.id = 'sw-panel-css';
-        style.textContent = '#sw-panel .vip-row{display:flex;justify-content:space-between;align-items:center;padding:9px 14px;margin:5px 0;border-radius:999px;cursor:pointer;background:rgba(255,255,255,.035);border:1px solid transparent;transition:all .18s;}#sw-panel .vip-row:hover{background:rgba(255,255,255,.08);border-color:rgba(192,132,252,.5);}#sw-panel .vip-row.on{background:linear-gradient(90deg,rgba(192,132,252,.22),rgba(244,114,182,.1));border-color:rgba(192,132,252,.5);}#sw-panel .vip-label{font-weight:600;font-size:12px;}#sw-panel .vip-toggle{width:38px;height:20px;border-radius:999px;background:rgba(255,255,255,.1);position:relative;transition:background .22s;flex-shrink:0;}#sw-panel .vip-toggle::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#9d94b8;transition:transform .26s cubic-bezier(.22,1,.36,1),background .22s;}#sw-panel .vip-row.on .vip-toggle{background:linear-gradient(135deg,#c084fc,#f472b6);}#sw-panel .vip-row.on .vip-toggle::after{transform:translateX(18px);background:#fff;}';
+        style.textContent = '#sw-panel .vip-row{display:flex;justify-content:space-between;align-items:center;padding:9px 14px;margin:5px 0;border-radius:999px;cursor:pointer;background:rgba(255,255,255,.035);border:1px solid transparent;transition:all .18s;}#sw-panel .vip-row:hover{background:rgba(255,255,255,.08);border-color:rgba(192,132,252,.5);}#sw-panel .vip-row.on{background:linear-gradient(90deg,rgba(192,132,252,.22),rgba(244,114,182,.1));border-color:rgba(192,132,252,.5);}#sw-panel .vip-label{font-weight:600;font-size:12px;}#sw-panel .vip-toggle{width:38px;height:20px;border-radius:999px;background:rgba(255,255,255,.1);position:relative;transition:background .22s;flex-shrink:0;}#sw-panel .vip-toggle::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#9d94b8;transition:transform .26s cubic-bezier(.22,1,.36,1),background .22s;}#sw-panel .vip-row.on .vip-toggle{background:linear-gradient(135deg,#c084fc,#f472b6);}#sw-panel .vip-row.on .vip-toggle::after{transform:translateX(18px);background:#fff;}#sw-text-slider::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 2px 6px rgba(0,0,0,.5);cursor:pointer;}#sw-text-slider::-moz-range-thumb{width:18px;height:18px;border-radius:50%;background:#fff;border:none;box-shadow:0 2px 6px rgba(0,0,0,.5);cursor:pointer;}';
         document.head.appendChild(style);
+
+        // Wire text slider
+        var slider = panel.querySelector('#sw-text-slider');
+        var sliderVal = panel.querySelector('#sw-text-val');
+        slider.value = String(currentTextScale);
+        sliderVal.textContent = currentTextScale + '%';
+        slider.addEventListener('input', function () {
+            var v = parseFloat(slider.value);
+            currentTextScale = v;
+            sliderVal.textContent = v + '%';
+            applyTextScale(v);
+        });
+
         var rows = panel.querySelector('#sw-rows');
         var persisted = {}; try { persisted = JSON.parse(gmGet('features_state', '{}')); } catch (e) {}
         Object.keys(features).forEach(function (key) {
@@ -1096,9 +1156,7 @@ class MainActivity : AppCompatActivity() {
 })();
 """
         private val BRIDGE_JS: String by lazy {
-            buildString {
-                append(PART_1); append(PART_2); append(PART_3); append(PART_4)
-            }
+            buildString { append(PART_1); append(PART_2); append(PART_3); append(PART_4) }
         }
     }
 }
