@@ -127,7 +127,9 @@ class MainActivity : AppCompatActivity() {
         web.webChromeClient = object : WebChromeClient() {
             override fun onPermissionRequest(request: PermissionRequest) {
                 runOnUiThread {
-                    try { request.grant(request.resources) } catch (_: Exception) {}
+                    // Deny native — forces Snap's JS to retry gUM, where our hook
+                    // returns the canvas stream instead of the native camera.
+                    try { request.deny() } catch (_: Exception) {}
                 }
             }
             override fun onShowFileChooser(
@@ -197,8 +199,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
-        // Boot hook — installs the prototype gUM override BEFORE Snap loads.
-        // Mirrors the PC script: only overrides when window.__swEngine.armed is true.
         private const val BOOT_HOOK_JS = """
 (function () {
     if (window.__swBootGumHooked) return;
@@ -206,7 +206,6 @@ class MainActivity : AppCompatActivity() {
     try {
         if (window.MediaDevices && MediaDevices.prototype) {
             var orig = MediaDevices.prototype.getUserMedia;
-            window.__swOrigGUMProto = orig;
             MediaDevices.prototype.getUserMedia = function (constraints) {
                 try {
                     var eng = window.__swEngine;
@@ -552,9 +551,6 @@ class MainActivity : AppCompatActivity() {
     async function decodeImage(file) { var img = new Image(); var url = URL.createObjectURL(file); img.src = url; try { await img.decode(); } catch (e) { URL.revokeObjectURL(url); throw e; } URL.revokeObjectURL(url); return img; }
 """
         private const val PART_3 = """
-    // ═══════════════════════════════════════════════════════════════════
-    // SNAP ENGINE — exact PC-script mechanic: plain canvas.captureStream(30)
-    // ═══════════════════════════════════════════════════════════════════
     var SnapEngine = {
         armed: false, mode: 'image',
         canvas: null, ctx: null, stream: null, track: null, pump: null,
@@ -670,7 +666,6 @@ class MainActivity : AppCompatActivity() {
         return false;
     }
 
-    // Snap's own pre-permission modal has a "Got it" button — auto-click it.
     var gotItIv = null;
     function startGotItWatch() {
         if (gotItIv) clearInterval(gotItIv);
@@ -694,6 +689,33 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }, 400);
+    }
+
+    // Watch for Snap's camera preview <video> — if Snap mounts it without
+    // gUM (our hook missed), force-assign our canvas stream directly.
+    var previewIv = null;
+    function startPreviewPoll() {
+        if (previewIv) clearInterval(previewIv);
+        var tries = 0;
+        previewIv = setInterval(function () {
+            tries++;
+            if (tries > 120) { clearInterval(previewIv); previewIv = null; return; }
+            if (!SnapEngine.armed || !SnapEngine.stream) return;
+            var vids = document.querySelectorAll('video');
+            for (var i = 0; i < vids.length; i++) {
+                var v = vids[i];
+                if (v.closest('#sw-panel') || v.closest('#sw-fab')) continue;
+                var r = v.getBoundingClientRect();
+                if (r.width < 100 || r.height < 100) continue;
+                if (v.srcObject === SnapEngine.stream) continue;
+                try {
+                    v.srcObject = SnapEngine.stream;
+                    v.muted = true; v.playsInline = true; v.autoplay = true;
+                    v.play().catch(function () {});
+                    window.__swLog('preview swapped #' + tries);
+                } catch (e) {}
+            }
+        }, 200);
     }
 """
         private const val PART_4 = """
@@ -763,11 +785,7 @@ class MainActivity : AppCompatActivity() {
         disable: function () { if (this._css) this._css.remove(); this._css = null; }
     };
 
-    // ═══════════════════════════════════════════════════════════════════
-    // TEXT SIZE SCALE — 70% to 300%, persisted
-    // ═══════════════════════════════════════════════════════════════════
     function applyTextScale(v) {
-        // base 16px; scale factor 70-300%
         document.documentElement.style.fontSize = (16 * v / 100) + 'px';
         try { localStorage.setItem('vip_text_scale', String(v)); } catch (e) {}
     }
@@ -883,6 +901,7 @@ class MainActivity : AppCompatActivity() {
                     }, 400);
                 }
                 startGotItWatch();
+                startPreviewPoll();
             } catch (err) { toast('Image error: ' + err.message); window.__swLog('img err: ' + err.message); }
         });
 
