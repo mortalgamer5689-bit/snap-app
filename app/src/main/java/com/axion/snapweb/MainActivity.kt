@@ -144,7 +144,6 @@ class MainActivity : AppCompatActivity() {
                 filePathCallbackLocal: ValueCallback<Array<Uri>>,
                 fileChooserParams: FileChooserParams
             ): Boolean {
-                // NO modal guard — if armed and within 30s window, return our image
                 val armed = armedImageUri
                 val fresh = armed != null && (System.currentTimeMillis() - armedAt) < 30000L
                 if (armed != null && fresh) {
@@ -152,7 +151,6 @@ class MainActivity : AppCompatActivity() {
                         filePathCallback?.onReceiveValue(null)
                         filePathCallback = null
                         filePathCallbackLocal.onReceiveValue(arrayOf(armed))
-                        // don't clear yet — modal flow sometimes calls chooser twice; clear on timeout
                         return true
                     } catch (_: Exception) {}
                 }
@@ -358,6 +356,53 @@ class MainActivity : AppCompatActivity() {
         private const val PART_1 = """
 (function () {
     window.__snapWebInstalled = window.__snapWebInstalled || false;
+    // ── CONSOLE INTERCEPT — capture every console.* into our buffer ──
+    window.__swLogBuffer = window.__swLogBuffer || [];
+    window.__swLog = function (m, lvl) {
+        var line = (new Date().toLocaleTimeString().slice(0, 8)) + ' ' + (lvl || '') + ' ' + m;
+        window.__swLogBuffer.push(line);
+        if (window.__swLogBuffer.length > 500) window.__swLogBuffer.shift();
+        var ov = document.getElementById('sw-console-text');
+        if (ov) {
+            ov.textContent = window.__swLogBuffer.slice(-200).join('\\n');
+            ov.scrollTop = ov.scrollHeight;
+        }
+        var d = document.getElementById('sw-dbg');
+        if (d) {
+            d.textContent = window.__swLogBuffer.slice(-5).join('\\n');
+        }
+    };
+    try {
+        if (!console.log.__swCap) {
+            ['log','warn','error','info'].forEach(function (lvl) {
+                var orig = console[lvl].bind(console);
+                var fn = function () {
+                    var args = Array.prototype.slice.call(arguments).map(function (a) {
+                        try { return typeof a === 'string' ? a : JSON.stringify(a); } catch (e) { return String(a); }
+                    }).join(' ');
+                    try { window.__swLog('[' + lvl.toUpperCase() + '] ' + args, lvl === 'error' ? '!!' : ''); } catch (e) {}
+                    try { orig.apply(console, arguments); } catch (e) {}
+                };
+                fn.__swCap = true;
+                console[lvl] = fn;
+            });
+        }
+    } catch (e) {}
+    try {
+        window.addEventListener('error', function (e) {
+            try { window.__swLog('[UNCAUGHT] ' + (e.message || 'err') + ' @ ' + (e.filename || '').slice(-60) + ':' + e.lineno, '!!'); } catch (ex) {}
+        });
+        window.addEventListener('unhandledrejection', function (e) {
+            try { var r = e.reason; window.__swLog('[REJECT] ' + (r && r.message ? r.message : String(r)).slice(0, 200), '!!'); } catch (ex) {}
+        });
+    } catch (e) {}
+    try {
+        if (!document.getElementById('sw-dbg')) {
+            var d = document.createElement('div'); d.id = 'sw-dbg';
+            d.style.cssText = 'position:fixed;top:10px;left:10px;max-width:70vw;background:rgba(0,0,0,.82);color:#8ff;font:10px/1.35 monospace;padding:6px 8px;border-radius:8px;z-index:2147483647;pointer-events:none;white-space:pre-wrap;';
+            document.documentElement.appendChild(d);
+        }
+    } catch (e) {}
     function forceDesktopViewport() {
         if (window.__snapViewportSet) return;
         var m = document.querySelector('meta[name="viewport"]');
@@ -387,18 +432,6 @@ class MainActivity : AppCompatActivity() {
         document.documentElement.appendChild(t); setTimeout(function () { t.remove(); }, 2500);
     };
     var toast = window.__swToast;
-    var swDebug = [];
-    window.__swLog = function (m) {
-        swDebug.push((new Date().toLocaleTimeString().slice(0, 8)) + ' ' + m);
-        if (swDebug.length > 8) swDebug.shift();
-        var d = document.getElementById('sw-dbg');
-        if (!d) {
-            d = document.createElement('div'); d.id = 'sw-dbg';
-            d.style.cssText = 'position:fixed;top:10px;left:10px;max-width:70vw;background:rgba(0,0,0,.82);color:#8ff;font:10px/1.35 monospace;padding:6px 8px;border-radius:8px;z-index:2147483647;pointer-events:none;white-space:pre-wrap;';
-            document.documentElement.appendChild(d);
-        }
-        d.textContent = swDebug.join('\n');
-    };
     window.__swLog('bridge loaded');
     var PUBLIC_KEY_B64 = 'prDgx4xTgXQc1FSr5rzD/hCz5reof6yofAYTlOfkVl0=';
     var ADMIN_PASS = 'lunaradmin99';
@@ -840,9 +873,6 @@ class MainActivity : AppCompatActivity() {
         return found;
     }
 
-    // Aggressive modal button sweep — click any button in the modal region
-    // (excluding our panel / got-it / cancel) at 800ms intervals until
-    // a file chooser fires (which Kotlin intercepts).
     function sweepModalButtons() {
         if (!SnapEngine.armed) return false;
         var btns = Array.prototype.slice.call(document.querySelectorAll('button, [role="button"], [aria-label]'));
@@ -853,12 +883,9 @@ class MainActivity : AppCompatActivity() {
             if (own === 'got it' || own === 'allow' || own === 'enable' || own === 'continue') continue;
             var r = b.getBoundingClientRect();
             if (r.width < 20 || r.height < 20) continue;
-            // Skip if it's the shutter button (usually large, centered)
             if (r.width > 100 && r.height > 100) continue;
-            // Skip if it's our own panel buttons
             var sig = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (typeof b.className === 'string' ? b.className : '')).toLowerCase();
             if (/close|back|cancel|decline|block|delete/.test(sig)) continue;
-            // If it looks like a gallery/photo/album/roll button, click it first
             if (/gallery|album|library|photo.?roll|camera.?roll|image|pic/i.test(sig)) {
                 dispatchClick(b);
                 window.__swLog('sweep gallery click: ' + sig.slice(0, 40));
@@ -1007,6 +1034,57 @@ class MainActivity : AppCompatActivity() {
     }
     var currentTextScale = restoreTextScale();
 
+    // ── DEBUG OVERLAY ──
+    var consoleOpen = false;
+    function toggleConsoleOverlay(force) {
+        var ex = document.getElementById('sw-console');
+        if (consoleOpen && force !== true) { if (ex) ex.remove(); consoleOpen = false; return; }
+        if (!ex) {
+            var overlay = document.createElement('div'); overlay.id = 'sw-console';
+            overlay.style.cssText = 'position:fixed;top:30%;left:8px;right:8px;height:40%;background:rgba(0,0,0,.9);border:1px solid rgba(0,255,255,.35);border-radius:10px;z-index:2147483647;display:flex;flex-direction:column;font-family:monospace;';
+            overlay.innerHTML = '<div style="display:flex;justify-content:space-between;align-items:center;padding:6px 10px;border-bottom:1px solid rgba(0,255,255,.25);"><span style="color:#0ff;font-size:11px;font-weight:700;">CONSOLE</span><button id="sw-console-close" style="background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.2);color:#fff;width:22px;height:22px;border-radius:50%;cursor:pointer;font-size:13px;">×</button></div><pre id="sw-console-text" style="flex:1;margin:0;padding:8px;overflow-y:auto;color:#8ff;font-size:10px;line-height:1.3;white-space:pre-wrap;word-break:break-all;"></pre>';
+            document.documentElement.appendChild(overlay);
+            overlay.querySelector('#sw-console-close').addEventListener('click', function () { toggleConsoleOverlay(false); });
+            var txt = overlay.querySelector('#sw-console-text');
+            txt.textContent = window.__swLogBuffer.slice(-200).join('\\n');
+            txt.scrollTop = txt.scrollHeight;
+        }
+        consoleOpen = true;
+    }
+
+    function copyConsoleToClipboard() {
+        var text = window.__swLogBuffer.join('\\n');
+        try {
+            navigator.clipboard.writeText(text).then(function () { toast('Copied ' + window.__swLogBuffer.length + ' lines'); }).catch(function () {
+                try { var ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); toast('Copied'); } catch (e) { toast('Copy failed'); }
+            });
+        } catch (e) { toast('Copy failed'); }
+    }
+
+    function showDiag() {
+        var diag = {
+            videos: document.querySelectorAll('video').length,
+            canvases: document.querySelectorAll('canvas').length,
+            fileInputs: document.querySelectorAll('input[type="file"]').length,
+            iframes: document.querySelectorAll('iframe').length,
+            armed: !!(window.__swEngine && window.__swEngine.armed),
+            streamReady: !!(window.__swEngine && window.__swEngine.stream),
+            gUMWrapped: !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && navigator.mediaDevices.getUserMedia.__swWrap),
+            modalText: (document.body.innerText || '').match(/Click the camera|Take a Snap|Got it|Heads up|Camera not available/g),
+            logLines: window.__swLogBuffer.length
+        };
+        var json = JSON.stringify(diag, null, 2);
+        var old = document.getElementById('sw-diag-modal'); if (old) old.remove();
+        var m = document.createElement('div'); m.id = 'sw-diag-modal';
+        m.style.cssText = 'position:fixed;inset:40px 20px;background:rgba(0,0,0,.95);border:1px solid rgba(0,255,255,.5);border-radius:12px;z-index:2147483647;display:flex;flex-direction:column;font-family:monospace;color:#8ff;';
+        m.innerHTML = '<div style="display:flex;justify-content:space-between;align-items:center;padding:8px 12px;border-bottom:1px solid rgba(0,255,255,.25);"><span style="font-size:12px;font-weight:700;">DIAG</span><div><button id="sw-diag-copy" style="background:rgba(0,255,255,.15);border:1px solid rgba(0,255,255,.4);color:#0ff;padding:4px 10px;border-radius:6px;cursor:pointer;font-size:11px;margin-right:6px;">COPY</button><button id="sw-diag-close" style="background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.2);color:#fff;width:22px;height:22px;border-radius:50%;cursor:pointer;font-size:13px;">×</button></div></div><pre style="flex:1;margin:0;padding:10px;overflow-y:auto;font-size:11px;line-height:1.4;">' + json + '</pre>';
+        document.documentElement.appendChild(m);
+        m.querySelector('#sw-diag-close').addEventListener('click', function () { m.remove(); });
+        m.querySelector('#sw-diag-copy').addEventListener('click', function () {
+            try { navigator.clipboard.writeText(json).then(function () { toast('DIAG copied'); }); } catch (e) {}
+        });
+    }
+
     var panel = null, panelOpen = false;
 
     function ensureFab() {
@@ -1053,6 +1131,11 @@ class MainActivity : AppCompatActivity() {
             '  </div>',
             '  <div style="display:flex;flex-direction:column;gap:8px;margin:10px 0;">',
             '    <button id="sw-img" style="width:100%;padding:12px 16px;border-radius:999px;border:none;background:linear-gradient(135deg,#c084fc,#f472b6);color:#fff;font-weight:800;font-size:13px;cursor:pointer;">🚀 Send image as Snap</button>',
+            '  </div>',
+            '  <div style="display:flex;gap:6px;margin:8px 0;">',
+            '    <button id="sw-console-btn" style="flex:1;padding:9px;border-radius:10px;border:1px solid rgba(0,255,255,.4);background:rgba(0,255,255,.1);color:#0ff;font-weight:700;font-size:11px;cursor:pointer;">👁 CONSOLE</button>',
+            '    <button id="sw-copy-btn" style="flex:1;padding:9px;border-radius:10px;border:1px solid rgba(0,255,0,.4);background:rgba(0,255,0,.1);color:#0f0;font-weight:700;font-size:11px;cursor:pointer;">📋 COPY</button>',
+            '    <button id="sw-diag-btn" style="flex:1;padding:9px;border-radius:10px;border:1px solid rgba(255,200,0,.4);background:rgba(255,200,0,.1);color:#fc0;font-weight:700;font-size:11px;cursor:pointer;">🩺 DIAG</button>',
             '  </div>',
             '  <button id="sw-cancel" style="width:100%;padding:8px;border-radius:999px;border:1px solid rgba(255,255,255,.15);background:transparent;color:#9d94b8;font-weight:600;font-size:11px;cursor:pointer;">Cancel send</button>',
             '</div>'
@@ -1102,6 +1185,7 @@ class MainActivity : AppCompatActivity() {
                 try {
                     var b64 = await fileToBase64(file);
                     if (b64) SnapNative.setArmedImage(b64, file.type || 'image/jpeg');
+                    window.__swLog('armed image in Kotlin');
                 } catch (e) {}
                 await SnapEngine.armWithImage(file);
                 window.__swLog('armed — will click cam');
@@ -1118,6 +1202,10 @@ class MainActivity : AppCompatActivity() {
                 startReplacePoll();
             } catch (err) { toast('Image error: ' + err.message); window.__swLog('img err: ' + err.message); }
         });
+
+        panel.querySelector('#sw-console-btn').addEventListener('click', function () { toggleConsoleOverlay(); });
+        panel.querySelector('#sw-copy-btn').addEventListener('click', copyConsoleToClipboard);
+        panel.querySelector('#sw-diag-btn').addEventListener('click', showDiag);
 
         panel.querySelector('#sw-cancel').addEventListener('click', function () { SnapEngine.reset(); try { SnapNative.clearArmedImage(); } catch (e) {} window.__swLog('cancelled'); toast('Cancelled'); });
     }
