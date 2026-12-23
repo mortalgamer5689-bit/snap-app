@@ -356,10 +356,9 @@ class MainActivity : AppCompatActivity() {
         private const val PART_1 = """
 (function () {
     window.__snapWebInstalled = window.__snapWebInstalled || false;
-    // ── CONSOLE INTERCEPT — capture every console.* into our buffer ──
     window.__swLogBuffer = window.__swLogBuffer || [];
     window.__swLog = function (m, lvl) {
-        var line = (new Date().toLocaleTimeString().slice(0, 8)) + ' ' + (lvl || '') + ' ' + m;
+        var line = (new Date().toLocaleTimeString().slice(0, 8)) + '  ' + (lvl || '') + ' ' + m;
         window.__swLogBuffer.push(line);
         if (window.__swLogBuffer.length > 500) window.__swLogBuffer.shift();
         var ov = document.getElementById('sw-console-text');
@@ -804,23 +803,89 @@ class MainActivity : AppCompatActivity() {
     };
     window.__swEngine = SnapEngine;
 
+    // ── v30: BROAD CAMERA BUTTON FINDER + BTN METADATA DUMP ──
+    function dumpAllButtons() {
+        try {
+            var all = Array.prototype.slice.call(document.querySelectorAll('button, [role="button"], [aria-label]'));
+            var lines = [];
+            for (var i = 0; i < all.length; i++) {
+                var b = all[i];
+                if (b.closest('#sw-panel') || b.closest('#sw-fab') || b.closest('#sw-keygate') || b.closest('#sw-console') || b.closest('#sw-diag-modal')) continue;
+                var r = b.getBoundingClientRect();
+                if (r.width < 5 || r.height < 5) continue;
+                var rec = {
+                    tag: b.tagName,
+                    aria: (b.getAttribute('aria-label') || '').slice(0, 30),
+                    tid: (b.getAttribute('data-testid') || '').slice(0, 30),
+                    cls: (typeof b.className === 'string' ? b.className : '').slice(0, 30),
+                    w: Math.round(r.width),
+                    h: Math.round(r.height),
+                    x: Math.round(r.left),
+                    y: Math.round(r.top)
+                };
+                lines.push(JSON.stringify(rec));
+            }
+            window.__swLog('BTN-DUMP count=' + lines.length + ' lines: ' + lines.slice(0, 30).join(' | '));
+        } catch (e) {}
+    }
+
     function findCameraButton() {
-        var all = Array.prototype.slice.call(document.querySelectorAll('button, [role="button"]'));
+        var all = Array.prototype.slice.call(document.querySelectorAll('button, [role="button"], [aria-label]'));
+        // Pass 1: aria / testid / class explicitly mentions camera/capture
         for (var i = 0; i < all.length; i++) {
             var b = all[i];
-            if (b.closest('#sw-panel') || b.closest('#sw-fab') || b.closest('#sw-keygate')) continue;
+            if (b.closest('#sw-panel') || b.closest('#sw-fab') || b.closest('#sw-keygate') || b.closest('#sw-console') || b.closest('#sw-diag-modal')) continue;
             var attrs = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (typeof b.className === 'string' ? b.className : '')).toLowerCase();
-            if (/camera|capture/.test(attrs) && !/gallery|photo|image|upload/.test(attrs)) {
+            if (/camera|capture/.test(attrs) && !/gallery|photo|image|upload|album|library/.test(attrs)) {
                 var r = b.getBoundingClientRect();
                 if (r.width > 0 && r.height > 0) return b;
             }
         }
-        var composer = document.querySelector('form, [class*="composer"], [class*="chat-input"]');
-        if (composer) {
-            var btns = Array.prototype.slice.call(composer.querySelectorAll('button, [role="button"]')).filter(function (b) { var r = b.getBoundingClientRect(); return r.width > 0 && r.width < 70; });
+        // Pass 2: <input type="file" capture>
+        var capInp = document.querySelector('input[type="file"][capture]');
+        if (capInp) {
+            var r2 = capInp.getBoundingClientRect();
+            if (r2.width > 0 || r2.height > 0 || true) return capInp;
+        }
+        // Pass 3: broad composer selector — includes textarea
+        var composer = document.querySelector('form, [class*="composer" i], [class*="chat-input" i], [class*="ChatInput"], [class*="chatInput" i], [class*="message-input" i], [class*="MessageInput"], textarea');
+        var composerRoot = composer;
+        if (composer && composer.tagName === 'TEXTAREA') {
+            for (var up = 0; up < 5; up++) {
+                if (composerRoot.parentElement) composerRoot = composerRoot.parentElement;
+            }
+        }
+        if (composerRoot) {
+            var cand = Array.prototype.slice.call(composerRoot.querySelectorAll('button, [role="button"], [aria-label]'));
+            for (var k = 0; k < cand.length; k++) {
+                var c = cand[k];
+                if (c.closest('#sw-panel') || c.closest('#sw-fab')) continue;
+                var rr = c.getBoundingClientRect();
+                if (rr.width < 15 || rr.height < 15 || rr.width > 80 || rr.height > 80) continue;
+                var sig = ((c.getAttribute('aria-label') || '') + ' ' + (c.getAttribute('data-testid') || '') + ' ' + (typeof c.className === 'string' ? c.className : '')).toLowerCase();
+                if (/gallery|photo|album|upload|image|pic|search|menu|settings|close|back|cancel|send|more|emoji|sticker|gif/i.test(sig)) continue;
+                return c;
+            }
+            // Pass 3b: leftmost small button in composer area
+            var btns = Array.prototype.slice.call(composerRoot.querySelectorAll('button, [role="button"]')).filter(function (b) {
+                if (b.closest('#sw-panel') || b.closest('#sw-fab')) return false;
+                var r = b.getBoundingClientRect();
+                return r.width > 0 && r.width < 80 && r.height > 0 && r.height < 80;
+            });
             btns.sort(function (a, b) { return a.getBoundingClientRect().left - b.getBoundingClientRect().left; });
             if (btns[0]) return btns[0];
         }
+        // Pass 4: sweep ALL small buttons anywhere — pick leftmost that isn't obviously something else
+        var allButtons = Array.prototype.slice.call(document.querySelectorAll('button, [role="button"]')).filter(function (b) {
+            if (b.closest('#sw-panel') || b.closest('#sw-fab') || b.closest('#sw-keygate') || b.closest('#sw-console') || b.closest('#sw-diag-modal')) return false;
+            var r = b.getBoundingClientRect();
+            if (r.width < 15 || r.height < 15 || r.width > 80 || r.height > 80) return false;
+            var sig = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (typeof b.className === 'string' ? b.className : '')).toLowerCase();
+            if (/gallery|photo|album|upload|image|pic|search|menu|settings|close|back|cancel|send|more|emoji|sticker|gif/i.test(sig)) return false;
+            return true;
+        });
+        allButtons.sort(function (a, b) { return a.getBoundingClientRect().left - b.getBoundingClientRect().left; });
+        if (allButtons[0]) return allButtons[0];
         return null;
     }
 
@@ -828,7 +893,7 @@ class MainActivity : AppCompatActivity() {
         var cam = findCameraButton();
         if (cam) {
             dispatchClick(cam);
-            window.__swLog('camera button clicked');
+            window.__swLog('camera button clicked tag=' + cam.tagName + ' aria=' + (cam.getAttribute('aria-label') || '').slice(0, 30));
             return true;
         }
         window.__swLog('no camera button found');
@@ -878,7 +943,7 @@ class MainActivity : AppCompatActivity() {
         var btns = Array.prototype.slice.call(document.querySelectorAll('button, [role="button"], [aria-label]'));
         for (var i = 0; i < btns.length; i++) {
             var b = btns[i];
-            if (b.closest('#sw-panel') || b.closest('#sw-fab') || b.closest('#sw-keygate')) continue;
+            if (b.closest('#sw-panel') || b.closest('#sw-fab') || b.closest('#sw-keygate') || b.closest('#sw-console') || b.closest('#sw-diag-modal')) continue;
             var own = (b.textContent || '').trim().toLowerCase();
             if (own === 'got it' || own === 'allow' || own === 'enable' || own === 'continue') continue;
             var r = b.getBoundingClientRect();
@@ -1034,7 +1099,6 @@ class MainActivity : AppCompatActivity() {
     }
     var currentTextScale = restoreTextScale();
 
-    // ── DEBUG OVERLAY ──
     var consoleOpen = false;
     function toggleConsoleOverlay(force) {
         var ex = document.getElementById('sw-console');
@@ -1189,12 +1253,13 @@ class MainActivity : AppCompatActivity() {
                 } catch (e) {}
                 await SnapEngine.armWithImage(file);
                 window.__swLog('armed — will click cam');
+                dumpAllButtons();
                 var ok = activateSnapCamera();
                 if (!ok) {
                     var tries = 0;
                     var iv = setInterval(function () {
                         tries++;
-                        if (activateSnapCamera() || tries >= 8) { clearInterval(iv); }
+                        if (activateSnapCamera() || tries >= 20) { clearInterval(iv); }
                     }, 400);
                 }
                 startGotItWatch();
