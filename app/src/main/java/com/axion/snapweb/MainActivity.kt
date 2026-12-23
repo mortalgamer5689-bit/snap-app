@@ -34,6 +34,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var prefs: android.content.SharedPreferences
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var redirectOnce = false
+    private var armedImageUri: Uri? = null
+    private var armedAt: Long = 0
+    private var armedClearHandler: android.os.Handler? = null
+    private var armedClearRunnable: Runnable? = null
 
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -56,6 +60,11 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("snapweb", MODE_PRIVATE)
+        armedClearHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+            WebView.setWebContentsDebuggingEnabled(true)
+        }
 
         val perms = mutableListOf<String>()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)
@@ -135,6 +144,18 @@ class MainActivity : AppCompatActivity() {
                 filePathCallbackLocal: ValueCallback<Array<Uri>>,
                 fileChooserParams: FileChooserParams
             ): Boolean {
+                // NO modal guard — if armed and within 30s window, return our image
+                val armed = armedImageUri
+                val fresh = armed != null && (System.currentTimeMillis() - armedAt) < 30000L
+                if (armed != null && fresh) {
+                    try {
+                        filePathCallback?.onReceiveValue(null)
+                        filePathCallback = null
+                        filePathCallbackLocal.onReceiveValue(arrayOf(armed))
+                        // don't clear yet — modal flow sometimes calls chooser twice; clear on timeout
+                        return true
+                    } catch (_: Exception) {}
+                }
                 filePathCallback?.onReceiveValue(null)
                 filePathCallback = filePathCallbackLocal
                 return try {
@@ -169,6 +190,35 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             @JavascriptInterface
+            fun setArmedImage(base64: String, mime: String) {
+                runOnUiThread {
+                    try {
+                        val data = android.util.Base64.decode(base64, android.util.Base64.DEFAULT)
+                        val ext = when {
+                            mime.contains("png") -> "png"
+                            mime.contains("gif") -> "gif"
+                            mime.contains("webp") -> "webp"
+                            else -> "jpg"
+                        }
+                        val file = java.io.File(cacheDir, "armed_${System.currentTimeMillis()}.$ext")
+                        file.outputStream().use { it.write(data) }
+                        armedImageUri?.let { old -> try { java.io.File(old.path ?: "").delete() } catch (_: Exception) {} }
+                        armedImageUri = Uri.fromFile(file)
+                        armedAt = System.currentTimeMillis()
+                        scheduleArmedClear()
+                    } catch (_: Exception) {}
+                }
+            }
+            @JavascriptInterface
+            fun clearArmedImage() {
+                runOnUiThread {
+                    cancelArmedClear()
+                    armedImageUri?.let { old -> try { java.io.File(old.path ?: "").delete() } catch (_: Exception) {} }
+                    armedImageUri = null
+                    armedAt = 0
+                }
+            }
+            @JavascriptInterface
             fun saveLicense(json: String) { prefs.edit().putString("license", json).apply() }
             @JavascriptInterface
             fun loadLicense(): String = prefs.getString("license", "") ?: ""
@@ -187,6 +237,22 @@ class MainActivity : AppCompatActivity() {
         web.loadUrl("https://web.snapchat.com/web/")
     }
 
+    private fun scheduleArmedClear() {
+        cancelArmedClear()
+        val r = Runnable {
+            armedImageUri?.let { old -> try { java.io.File(old.path ?: "").delete() } catch (_: Exception) {} }
+            armedImageUri = null
+            armedAt = 0
+        }
+        armedClearRunnable = r
+        armedClearHandler?.postDelayed(r, 30000L)
+    }
+
+    private fun cancelArmedClear() {
+        armedClearRunnable?.let { armedClearHandler?.removeCallbacks(it) }
+        armedClearRunnable = null
+    }
+
     private fun handleBack() {
         web.evaluateJavascript(
             "(function(){ if (window.__snapNav && window.__snapNav.back()) return 'handled'; return 'fallthrough'; })();"
@@ -199,17 +265,93 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val BOOT_HOOK_JS = """
 (function () {
-    if (window.__swBootHooked) return;
-    window.__swBootHooked = true;
     try {
-        var origPlay = HTMLMediaElement.prototype.play;
-        HTMLMediaElement.prototype.play = function () {
-            try {
-                var p = origPlay.apply(this, arguments);
-                if (p && p.catch) return p.catch(function () { return undefined; });
-                return p;
-            } catch (e) { return Promise.resolve(); }
-        };
+        if (!Function.prototype.toString.__swWrap) {
+            var origToStr = Function.prototype.toString;
+            var wrapped = function () {
+                try {
+                    if (this && (this === MediaDevices.prototype.getUserMedia || this === (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) || this === (window && window.getUserMedia))) {
+                        return 'function getUserMedia() { [native code] }';
+                    }
+                } catch (e) {}
+                return origToStr.apply(this, arguments);
+            };
+            wrapped.__swWrap = true;
+            Function.prototype.toString = wrapped;
+        }
+    } catch (e) {}
+    function installGumHookInWin(win) {
+        try {
+            if (win.MediaDevices && win.MediaDevices.prototype && !win.MediaDevices.prototype.getUserMedia.__swWrap) {
+                var origProto = win.MediaDevices.prototype.getUserMedia;
+                var protoWrap = function (constraints) {
+                    try {
+                        var eng = window.__swEngine;
+                        var armed = eng && eng.armed;
+                        if (typeof window.__swLog === 'function') window.__swLog('gUM(proto) armed=' + armed);
+                        if (armed && constraints && constraints.video) {
+                            return Promise.resolve(eng.freshStream());
+                        }
+                    } catch (e) {}
+                    return origProto.apply(this, arguments);
+                };
+                protoWrap.__swWrap = true;
+                win.MediaDevices.prototype.getUserMedia = protoWrap;
+            }
+            if (win.navigator && win.navigator.mediaDevices && win.navigator.mediaDevices.getUserMedia && !win.navigator.mediaDevices.getUserMedia.__swWrap) {
+                var origInst = win.navigator.mediaDevices.getUserMedia;
+                var instWrap = function (constraints) {
+                    try {
+                        var eng = window.__swEngine;
+                        var armed = eng && eng.armed;
+                        if (typeof window.__swLog === 'function') window.__swLog('gUM(inst) armed=' + armed);
+                        if (armed && constraints && constraints.video) {
+                            return Promise.resolve(eng.freshStream());
+                        }
+                    } catch (e) {}
+                    return origInst.apply(this, arguments);
+                };
+                instWrap.__swWrap = true;
+                win.navigator.mediaDevices.getUserMedia = instWrap;
+            }
+        } catch (e) {}
+        try {
+            if (win.HTMLMediaElement && !win.HTMLMediaElement.prototype.play.__swWrap) {
+                var origPlay = win.HTMLMediaElement.prototype.play;
+                var playWrap = function () {
+                    try {
+                        var p = origPlay.apply(this, arguments);
+                        if (p && p.catch) return p.catch(function () { return undefined; });
+                        return p;
+                    } catch (e) { return Promise.resolve(); }
+                };
+                playWrap.__swWrap = true;
+                win.HTMLMediaElement.prototype.play = playWrap;
+            }
+        } catch (e) {}
+    }
+    installGumHookInWin(window);
+    var checks = 0;
+    var iv = setInterval(function () {
+        installGumHookInWin(window);
+        checks++;
+        if (checks > 30) clearInterval(iv);
+    }, 100);
+    try {
+        var mo = new MutationObserver(function (muts) {
+            for (var i = 0; i < muts.length; i++) {
+                for (var j = 0; j < muts[i].addedNodes.length; j++) {
+                    var n = muts[i].addedNodes[j];
+                    if (n && n.tagName === 'IFRAME') {
+                        try {
+                            var w = n.contentWindow;
+                            if (w) installGumHookInWin(w);
+                        } catch (e) {}
+                    }
+                }
+            }
+        });
+        mo.observe(document.documentElement, { childList: true, subtree: true });
     } catch (e) {}
 })();
 """
@@ -524,6 +666,14 @@ class MainActivity : AppCompatActivity() {
         });
     }
     async function decodeImage(file) { var img = new Image(); var url = URL.createObjectURL(file); img.src = url; try { await img.decode(); } catch (e) { URL.revokeObjectURL(url); throw e; } URL.revokeObjectURL(url); return img; }
+    function fileToBase64(file) {
+        return new Promise(function (resolve) {
+            var r = new FileReader();
+            r.onloadend = function () { var s = String(r.result); resolve(s.split(',')[1] || ''); };
+            r.onerror = function () { resolve(''); };
+            r.readAsDataURL(file);
+        });
+    }
 """
         private const val PART_3 = """
     var SnapEngine = {
@@ -545,6 +695,7 @@ class MainActivity : AppCompatActivity() {
             }
             this.stream = stream; this.track = track;
             this._startPump();
+            window.__swLog('freshStream created');
             return stream;
         },
 
@@ -587,7 +738,6 @@ class MainActivity : AppCompatActivity() {
             window.__swLog('armed + canvas ready');
         },
 
-        // Replace every visible <video> — including inside shadow roots and iframes.
         forceReplaceAllVideos: function () {
             if (!this.armed || !this.stream) return 0;
             var n = 0;
@@ -644,9 +794,7 @@ class MainActivity : AppCompatActivity() {
     function activateSnapCamera() {
         var cam = findCameraButton();
         if (cam) {
-            try { cam.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch (e) {}
-            try { cam.focus && cam.focus(); } catch (e) {}
-            try { cam.click(); } catch (e) {}
+            dispatchClick(cam);
             window.__swLog('camera button clicked');
             return true;
         }
@@ -654,33 +802,118 @@ class MainActivity : AppCompatActivity() {
         return false;
     }
 
-    // Click any "Got it" / "Allow" / "Enable" / "Continue" button ONCE — do not re-show.
-    var gotItIv = null;
-    function startGotItWatch() {
-        if (gotItIv) clearInterval(gotItIv);
-        var tries = 0;
-        gotItIv = setInterval(function () {
-            tries++;
-            if (tries > 15) { clearInterval(gotItIv); gotItIv = null; return; }
-            var nodes = document.querySelectorAll('button, [role="button"], div, span, a');
+    function dispatchClick(el) {
+        try { el.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch (e) {}
+        try { el.focus && el.focus(); } catch (e) {}
+        var r = el.getBoundingClientRect();
+        var cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+        var base = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0 };
+        try { el.dispatchEvent(new PointerEvent('pointerdown', base)); } catch (e) {}
+        try { el.dispatchEvent(new MouseEvent('mousedown', base)); } catch (e) {}
+        try { el.dispatchEvent(new PointerEvent('pointerup', base)); } catch (e) {}
+        try { el.dispatchEvent(new MouseEvent('mouseup', base)); } catch (e) {}
+        try { el.dispatchEvent(new MouseEvent('click', base)); } catch (e) {}
+        try { el.click && el.click(); } catch (e) {}
+    }
+
+    function findGotItButton() {
+        var found = null;
+        function walk(root) {
+            if (found || !root) return;
+            var nodes = root.querySelectorAll ? root.querySelectorAll('button, [role="button"], div, span, a') : [];
             for (var i = 0; i < nodes.length; i++) {
                 var el = nodes[i];
-                if (el.closest('#sw-panel') || el.closest('#sw-fab') || el.closest('#sw-keygate')) continue;
+                try { if (el.closest && (el.closest('#sw-panel') || el.closest('#sw-fab') || el.closest('#sw-keygate'))) continue; } catch (e) {}
                 var own = (el.textContent || '').trim().toLowerCase();
                 if (own === 'got it' || own === 'allow' || own === 'enable' || own === 'continue') {
                     var r = el.getBoundingClientRect();
-                    if (r.width > 0 && r.height > 0) {
-                        try { el.click(); } catch (e) {}
-                        window.__swLog('clicked: ' + own);
-                        clearInterval(gotItIv); gotItIv = null;
-                        return;
-                    }
+                    if (r.width > 0 && r.height > 0) { found = el; return; }
                 }
             }
+            var all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+            for (var j = 0; j < all.length; j++) {
+                var e2 = all[j];
+                if (e2.shadowRoot) walk(e2.shadowRoot);
+            }
+        }
+        walk(document);
+        return found;
+    }
+
+    // Aggressive modal button sweep — click any button in the modal region
+    // (excluding our panel / got-it / cancel) at 800ms intervals until
+    // a file chooser fires (which Kotlin intercepts).
+    function sweepModalButtons() {
+        if (!SnapEngine.armed) return false;
+        var btns = Array.prototype.slice.call(document.querySelectorAll('button, [role="button"], [aria-label]'));
+        for (var i = 0; i < btns.length; i++) {
+            var b = btns[i];
+            if (b.closest('#sw-panel') || b.closest('#sw-fab') || b.closest('#sw-keygate')) continue;
+            var own = (b.textContent || '').trim().toLowerCase();
+            if (own === 'got it' || own === 'allow' || own === 'enable' || own === 'continue') continue;
+            var r = b.getBoundingClientRect();
+            if (r.width < 20 || r.height < 20) continue;
+            // Skip if it's the shutter button (usually large, centered)
+            if (r.width > 100 && r.height > 100) continue;
+            // Skip if it's our own panel buttons
+            var sig = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (typeof b.className === 'string' ? b.className : '')).toLowerCase();
+            if (/close|back|cancel|decline|block|delete/.test(sig)) continue;
+            // If it looks like a gallery/photo/album/roll button, click it first
+            if (/gallery|album|library|photo.?roll|camera.?roll|image|pic/i.test(sig)) {
+                dispatchClick(b);
+                window.__swLog('sweep gallery click: ' + sig.slice(0, 40));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    var gotItIv = null;
+    function startGotItWatch() {
+        if (gotItIv) clearInterval(gotItIv);
+        var outerTries = 0;
+        gotItIv = setInterval(function () {
+            outerTries++;
+            if (outerTries > 25) { clearInterval(gotItIv); gotItIv = null; return; }
+            var btn = findGotItButton();
+            if (!btn) return;
+            dispatchClick(btn);
+            window.__swLog('got-it clicked t=' + outerTries);
+            setTimeout(function () {
+                var still = findGotItButton();
+                if (still) {
+                    window.__swLog('still there, retry');
+                    try { still.click(); } catch (e) {}
+                    setTimeout(function () {
+                        var still2 = findGotItButton();
+                        if (still2) {
+                            try { if (still2.parentElement) still2.parentElement.click(); } catch (e) {}
+                            window.__swLog('parent click');
+                        } else {
+                            window.__swLog('modal gone (parent click)');
+                            clearInterval(gotItIv); gotItIv = null;
+                        }
+                    }, 400);
+                } else {
+                    window.__swLog('modal gone');
+                    clearInterval(gotItIv); gotItIv = null;
+                }
+            }, 500);
         }, 400);
     }
 
-    // Aggressive continuous replace — after camera opens, replace every visible <video>.
+    var sweepIv = null;
+    function startModalSweep() {
+        if (sweepIv) clearInterval(sweepIv);
+        var tries = 0;
+        sweepIv = setInterval(function () {
+            tries++;
+            if (tries > 40) { clearInterval(sweepIv); sweepIv = null; return; }
+            if (!SnapEngine.armed) return;
+            sweepModalButtons();
+        }, 800);
+    }
+
     var replaceIv = null;
     function startReplacePoll() {
         if (replaceIv) clearInterval(replaceIv);
@@ -866,6 +1099,10 @@ class MainActivity : AppCompatActivity() {
         panel.querySelector('#sw-img').addEventListener('click', async function () {
             var file = await pickFile('image/*'); if (!file) return;
             try {
+                try {
+                    var b64 = await fileToBase64(file);
+                    if (b64) SnapNative.setArmedImage(b64, file.type || 'image/jpeg');
+                } catch (e) {}
                 await SnapEngine.armWithImage(file);
                 window.__swLog('armed — will click cam');
                 var ok = activateSnapCamera();
@@ -877,11 +1114,12 @@ class MainActivity : AppCompatActivity() {
                     }, 400);
                 }
                 startGotItWatch();
+                startModalSweep();
                 startReplacePoll();
             } catch (err) { toast('Image error: ' + err.message); window.__swLog('img err: ' + err.message); }
         });
 
-        panel.querySelector('#sw-cancel').addEventListener('click', function () { SnapEngine.reset(); window.__swLog('cancelled'); toast('Cancelled'); });
+        panel.querySelector('#sw-cancel').addEventListener('click', function () { SnapEngine.reset(); try { SnapNative.clearArmedImage(); } catch (e) {} window.__swLog('cancelled'); toast('Cancelled'); });
     }
 
     function togglePanel() {
