@@ -119,6 +119,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 view.evaluateJavascript(BOOT_HOOK_JS, null)
+                view.evaluateJavascript(SNAPFLAG_JS, null)
             }
             override fun onPageFinished(view: WebView, url: String) {
                 super.onPageFinished(view, url)
@@ -129,6 +130,7 @@ class MainActivity : AppCompatActivity() {
                     return
                 }
                 view.evaluateJavascript(BOOT_HOOK_JS, null)
+                view.evaluateJavascript(SNAPFLAG_JS, null)
                 view.evaluateJavascript(BRIDGE_JS, null)
             }
         }
@@ -803,7 +805,6 @@ class MainActivity : AppCompatActivity() {
     };
     window.__swEngine = SnapEngine;
 
-    // ── v30: BROAD CAMERA BUTTON FINDER + BTN METADATA DUMP ──
     function dumpAllButtons() {
         try {
             var all = Array.prototype.slice.call(document.querySelectorAll('button, [role="button"], [aria-label]'));
@@ -831,7 +832,6 @@ class MainActivity : AppCompatActivity() {
 
     function findCameraButton() {
         var all = Array.prototype.slice.call(document.querySelectorAll('button, [role="button"], [aria-label]'));
-        // Pass 1: aria / testid / class explicitly mentions camera/capture
         for (var i = 0; i < all.length; i++) {
             var b = all[i];
             if (b.closest('#sw-panel') || b.closest('#sw-fab') || b.closest('#sw-keygate') || b.closest('#sw-console') || b.closest('#sw-diag-modal')) continue;
@@ -841,13 +841,11 @@ class MainActivity : AppCompatActivity() {
                 if (r.width > 0 && r.height > 0) return b;
             }
         }
-        // Pass 2: <input type="file" capture>
         var capInp = document.querySelector('input[type="file"][capture]');
         if (capInp) {
             var r2 = capInp.getBoundingClientRect();
             if (r2.width > 0 || r2.height > 0 || true) return capInp;
         }
-        // Pass 3: broad composer selector — includes textarea
         var composer = document.querySelector('form, [class*="composer" i], [class*="chat-input" i], [class*="ChatInput"], [class*="chatInput" i], [class*="message-input" i], [class*="MessageInput"], textarea');
         var composerRoot = composer;
         if (composer && composer.tagName === 'TEXTAREA') {
@@ -866,7 +864,6 @@ class MainActivity : AppCompatActivity() {
                 if (/gallery|photo|album|upload|image|pic|search|menu|settings|close|back|cancel|send|more|emoji|sticker|gif/i.test(sig)) continue;
                 return c;
             }
-            // Pass 3b: leftmost small button in composer area
             var btns = Array.prototype.slice.call(composerRoot.querySelectorAll('button, [role="button"]')).filter(function (b) {
                 if (b.closest('#sw-panel') || b.closest('#sw-fab')) return false;
                 var r = b.getBoundingClientRect();
@@ -875,7 +872,6 @@ class MainActivity : AppCompatActivity() {
             btns.sort(function (a, b) { return a.getBoundingClientRect().left - b.getBoundingClientRect().left; });
             if (btns[0]) return btns[0];
         }
-        // Pass 4: sweep ALL small buttons anywhere — pick leftmost that isn't obviously something else
         var allButtons = Array.prototype.slice.call(document.querySelectorAll('button, [role="button"]')).filter(function (b) {
             if (b.closest('#sw-panel') || b.closest('#sw-fab') || b.closest('#sw-keygate') || b.closest('#sw-console') || b.closest('#sw-diag-modal')) return false;
             var r = b.getBoundingClientRect();
@@ -1301,6 +1297,184 @@ class MainActivity : AppCompatActivity() {
             return false;
         }
     };
+})();
+"""
+        private val SNAPFLAG_JS: String = """
+(function () {
+  'use strict';
+  if (window.__snapFlagPatchInstalled) return;
+  window.__snapFlagPatchInstalled = true;
+
+  var CREATE_URL = 'messagingcoreservice.MessagingCoreService/CreateContentMessage';
+  var UPLOAD_URL = 'snapchat.content.v2.MediaDeliveryService/getUploadLocations';
+  var CANDIDATES = [2, 3, 1, 4];
+  var currentIdx = 0;
+  var lastCreateBody = null;
+  var lastCreateUrl = null;
+  var lastCreateInit = null;
+  var acceptedValue = null;
+
+  function readVarint(buf, pos) {
+    var result = 0, shift = 0, b;
+    while (pos < buf.length) {
+      b = buf[pos++];
+      result |= (b & 0x7f) << shift;
+      if ((b & 0x80) === 0) return { value: result, pos: pos };
+      shift += 7;
+      if (shift > 35) throw new Error('varint too long');
+    }
+    throw new Error('varint truncated');
+  }
+  function writeVarint(value) {
+    var out = [];
+    while (value > 0x7f) { out.push((value & 0x7f) | 0x80); value >>>= 7; }
+    out.push(value);
+    return out;
+  }
+  function walkFields(buf, start, end, visit) {
+    var pos = start;
+    while (pos < end) {
+      var tagStart = pos;
+      var tv = readVarint(buf, pos); pos = tv.pos;
+      var fieldNum = tv.value >>> 3, wireType = tv.value & 7;
+      var valueStart = pos, valueEnd, value;
+      if (wireType === 0) { var vv = readVarint(buf, pos); value = vv.value; pos = vv.pos; valueEnd = vv.pos; }
+      else if (wireType === 2) { var lv = readVarint(buf, pos); valueStart = lv.pos; valueEnd = lv.pos + lv.value; pos = valueEnd; }
+      else if (wireType === 1) { valueStart = pos; valueEnd = pos + 8; pos = valueEnd; }
+      else if (wireType === 5) { valueStart = pos; valueEnd = pos + 4; pos = valueEnd; }
+      else throw new Error('wire ' + wireType);
+      if (visit({ fieldNum: fieldNum, wireType: wireType, tagStart: tagStart, valueStart: valueStart, valueEnd: valueEnd, value: value }) === false) return pos;
+    }
+    return pos;
+  }
+  function splitGrpcFrame(bytes) {
+    if (bytes.length < 5) throw new Error('short');
+    var len = (bytes[1] << 24) | (bytes[2] << 16) | (bytes[3] << 8) | bytes[4];
+    return { flag: bytes[0], body: bytes.subarray(5, 5 + len) };
+  }
+  function buildGrpcFrame(flag, body) {
+    var out = new Uint8Array(5 + body.length);
+    out[0] = flag;
+    out[1] = (body.length >>> 24) & 0xff;
+    out[2] = (body.length >>> 16) & 0xff;
+    out[3] = (body.length >>> 8) & 0xff;
+    out[4] = body.length & 0xff;
+    out.set(body, 5);
+    return out;
+  }
+  function rewriteCreateBody(body, value) {
+    var bytes = new Uint8Array(body);
+    var patched = 0;
+    walkFields(bytes, 0, bytes.length, function (f) {
+      if (f.fieldNum === 1 && f.wireType === 2) {
+        walkFields(bytes, f.valueStart, f.valueEnd, function (nf) {
+          if (nf.fieldNum === 1 && nf.wireType === 0) {
+            var enc = writeVarint(value);
+            for (var i = 0; i < enc.length; i++) bytes[nf.valueStart + i] = enc[i];
+            patched++;
+          }
+        });
+      }
+    });
+    return { bytes: bytes, patched: patched };
+  }
+  function rewriteUploadBody(body, value) {
+    var bytes = new Uint8Array(body);
+    var patched = 0;
+    walkFields(bytes, 0, bytes.length, function (f) {
+      if ((f.fieldNum === 2 || f.fieldNum === 4 || f.fieldNum === 16) && f.wireType === 0) {
+        var enc = writeVarint(value);
+        for (var i = 0; i < enc.length; i++) bytes[f.valueStart + i] = enc[i];
+        patched++;
+      }
+    });
+    return { bytes: bytes, patched: patched };
+  }
+  function getGrpcStatus(resp, bodyText) {
+    try {
+      var h = resp.headers && resp.headers.get && resp.headers.get('grpc-status');
+      if (h !== null && h !== undefined) return parseInt(h, 10);
+    } catch (e) {}
+    if (bodyText) {
+      var m = bodyText.match(/grpc-status[^\d]*(\d+)/i);
+      if (m) return parseInt(m[1], 10);
+    }
+    return null;
+  }
+  function readBodyText(resp) {
+    try {
+      return resp.clone().text();
+    } catch (e) { return Promise.resolve(''); }
+  }
+
+  var origFetch = window.fetch ? window.fetch.bind(window) : null;
+  if (!origFetch) return;
+  window.fetch = function (input, init) {
+    var url = typeof input === 'string' ? input : ((input && input.url) || '');
+    var isCreate = url.indexOf(CREATE_URL) !== -1;
+    var isUpload = url.indexOf(UPLOAD_URL) !== -1;
+    if (!isCreate && !isUpload) return origFetch(input, init);
+    if (!init || !init.body) return origFetch(input, init);
+
+    try {
+      var bodyBytes;
+      if (init.body instanceof Uint8Array) bodyBytes = new Uint8Array(init.body);
+      else if (init.body instanceof ArrayBuffer) bodyBytes = new Uint8Array(init.body);
+      else if (typeof init.body === 'string') bodyBytes = new TextEncoder().encode(init.body);
+      else return origFetch(input, init);
+
+      if (isUpload) {
+        var frameU = splitGrpcFrame(bodyBytes);
+        var resU = rewriteUploadBody(frameU.body, CANDIDATES[currentIdx]);
+        if (resU.patched > 0) {
+          init.body = buildGrpcFrame(frameU.flag, resU.bytes).buffer;
+          if (typeof window.__swLog === 'function') window.__swLog('[snapflag] upload patched ' + resU.patched + ' -> ' + CANDIDATES[currentIdx]);
+        }
+        return origFetch(input, init);
+      }
+
+      var frame = splitGrpcFrame(bodyBytes);
+      var res = rewriteCreateBody(frame.body, CANDIDATES[currentIdx]);
+      if (res.patched === 0) {
+        if (typeof window.__swLog === 'function') window.__swLog('[snapflag] no field found, passthrough');
+        return origFetch(input, init);
+      }
+      lastCreateBody = frame;
+      lastCreateUrl = url;
+      lastCreateInit = init;
+      init.body = buildGrpcFrame(frame.flag, res.bytes).buffer;
+      if (typeof window.__swLog === 'function') window.__swLog('[snapflag] create patched ' + res.patched + ' -> ' + CANDIDATES[currentIdx]);
+
+      return origFetch(input, init).then(function (resp) {
+        var status = resp.status;
+        readBodyText(resp).then(function (txt) {
+          var grpc = getGrpcStatus(resp, txt);
+          var ok = (status >= 200 && status < 300) && (grpc === 0 || grpc === null);
+          if (typeof window.__swLog === 'function') window.__swLog('[snapflag] create resp status=' + status + ' grpc=' + grpc + ' ok=' + ok);
+          if (ok) {
+            acceptedValue = CANDIDATES[currentIdx];
+            try { localStorage.setItem('vip_snapflag_value', String(acceptedValue)); } catch (e) {}
+            if (typeof window.__swLog === 'function') window.__swLog('[snapflag] ACCEPTED value=' + acceptedValue);
+          } else if (currentIdx < CANDIDATES.length - 1) {
+            currentIdx++;
+            if (typeof window.__swLog === 'function') window.__swLog('[snapflag] rejected, trying ' + CANDIDATES[currentIdx]);
+            setTimeout(function () {
+              var retry = new Uint8Array(lastCreateBody.body);
+              var r2 = rewriteCreateBody(retry, CANDIDATES[currentIdx]);
+              var newInit = Object.assign({}, lastCreateInit, { body: buildGrpcFrame(lastCreateBody.flag, r2.bytes).buffer });
+              window.fetch(lastCreateUrl, newInit);
+            }, 500);
+          } else {
+            if (typeof window.__swLog === 'function') window.__swLog('[snapflag] all candidates failed');
+          }
+        });
+        return resp;
+      });
+    } catch (e) {
+      if (typeof window.__swLog === 'function') window.__swLog('[snapflag] err ' + e.message);
+      return origFetch(input, init);
+    }
+  };
 })();
 """
         private val BRIDGE_JS: String by lazy {
